@@ -1,5 +1,5 @@
 set-path() {
-  local output_file="/Users/kenneth.osterholm/Projects/ecosystem/cwd-path.js"
+  local output_file="$HOME/Projects/ecosystem/cwd-path.js"
   local escaped_path
 
   escaped_path=$(printf '%s' "$PWD" | sed 's/"/\\"/g')
@@ -12,7 +12,7 @@ sync-envs() {
   # localoptions restores the caller's options when the function returns.
   setopt localoptions err_return no_unset pipe_fail
 
-  local MAIN="/Users/kenneth.osterholm/Projects/shared-online-capabilities"
+  local MAIN="$HOME/Projects/shared-online-capabilities"
 
   if [ ! -d "$MAIN" ]; then
     echo "❌ MAIN path does not exist: $MAIN"
@@ -72,7 +72,7 @@ prepare-worktree() {
 }
 
 wt() {
-  local WORKTREES_DIR="/Users/kenneth.osterholm/Projects/worktrees"
+  local WORKTREES_DIR="$HOME/Projects/worktrees"
 
   if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "❌ Not inside a git repository"
@@ -481,7 +481,7 @@ _wt_clean() {
 cdwt() {
   setopt localoptions noxtrace
 
-  local dir="/Users/kenneth.osterholm/Projects/worktrees/shared-online-capabilities"
+  local dir="$HOME/Projects/worktrees/shared-online-capabilities"
 
   if [ ! -d "$dir" ]; then
     echo "Directory not found: $dir"
@@ -552,8 +552,8 @@ cdwt() {
 rmwt() {
   setopt localoptions noxtrace
 
-  local dir="/Users/kenneth.osterholm/Projects/worktrees/shared-online-capabilities"
-  local main_repo="/Users/kenneth.osterholm/Projects/shared-online-capabilities"
+  local dir="$HOME/Projects/worktrees/shared-online-capabilities"
+  local main_repo="$HOME/Projects/shared-online-capabilities"
 
   if [ ! -d "$dir" ]; then
     echo "Directory not found: $dir"
