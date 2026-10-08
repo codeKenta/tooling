@@ -478,6 +478,83 @@ _wt_clean() {
   printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( freed_kb / 1048576.0 ))
 }
 
+# Single-select picker used by cdwt and rmwt.
+# Usage: _wt_select <hint> <ansi-color> <"name<TAB>detail">...
+# Sets REPLY to the chosen index; returns 1 if cancelled.
+_wt_select() {
+  setopt localoptions noxtrace
+
+  local hint="$1" color="$2"
+  shift 2
+
+  local -a names details
+  local item w=0
+  for item in "$@"; do
+    names+=("${item%%$'\t'*}")
+    if [[ "$item" == *$'\t'* ]]; then details+=("${item#*$'\t'}"); else details+=(""); fi
+    (( ${#names[-1]} > w )) && w=${#names[-1]}
+  done
+
+  # Keep each row on one terminal line so redraws stay aligned.
+  local max_w=$(( ${COLUMNS:-120} - 1 - 2 - 2 - 30 ))
+  (( max_w < 20 )) && max_w=20
+  (( w > max_w )) && w=$max_w
+
+  local total=${#names} idx=1 drawn=0 cancelled=0 key rest i n
+
+  printf '\033[?25l'
+  trap 'printf "\033[?25h"' EXIT
+
+  while true; do
+    (( drawn )) && printf '\033[%dA' $(( total + 1 ))
+    drawn=1
+    printf '\033[J\033[2m  %s\033[0m\n' "$hint"
+    for (( i=1; i<=total; i++ )); do
+      n="${names[$i]}"
+      (( ${#n} > w )) && n="${n[1,w-1]}…"
+      if (( i == idx )); then
+        printf '\033[1;%sm▶ %-*s\033[0m  \033[2m%s\033[0m\n' "$color" "$w" "$n" "${details[$i]}"
+      else
+        printf '  %-*s  \033[2m%s\033[0m\n' "$w" "$n" "${details[$i]}"
+      fi
+    done
+
+    rest=""
+    IFS= read -rs -k1 key
+    if [[ "$key" == $'\e' ]]; then
+      IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
+      key="${key}${rest}"
+    fi
+
+    case "$key" in
+      $'\e[A'|k) idx=$(( idx == 1 ? total : idx - 1 )) ;;
+      $'\e[B'|j) idx=$(( idx == total ? 1 : idx + 1 )) ;;
+      $'\n'|$'\r') break ;;
+      q|$'\e'|$'\x03') cancelled=1; break ;;
+    esac
+  done
+
+  printf '\033[%dA\033[J' $(( total + 1 ))
+  (( cancelled )) && return 1
+  REPLY=$idx
+}
+
+# Lists worktree dirs under $1 as "name<TAB>detail" for _wt_select.
+_wt_select_items() {
+  local dir="$1" d name branch age
+  for d in "$dir"/*/; do
+    [ -d "$d" ] || continue
+    name="$(basename "${d%/}")"
+    branch="$(git -C "$d" branch --show-current 2>/dev/null)"
+    age="$(git -C "$d" log -1 --format=%cr 2>/dev/null)"
+    if [ -n "$branch" ] && [ "${branch//\//-}" != "$name" ]; then
+      printf '%s\t%s · %s\n' "$name" "$branch" "$age"
+    else
+      printf '%s\t%s\n' "$name" "$age"
+    fi
+  done
+}
+
 cdwt() {
   setopt localoptions noxtrace
 
@@ -488,65 +565,19 @@ cdwt() {
     return 1
   fi
 
-  local -a names
-  for d in "$dir"/*/; do
-    [ -d "$d" ] && names+=("$(basename "${d%/}")")
-  done
+  local -a items
+  items=("${(@f)$(_wt_select_items "$dir")}")
 
-  if [ ${#names[@]} -eq 0 ]; then
+  if [ -z "${items[1]}" ]; then
     echo "No worktrees found in $dir"
     return 1
   fi
 
-  local idx=1
-  local total=${#names[@]}
-  local i
+  _wt_select "↑↓ move · enter open · q cancel" 32 "${items[@]}" || return 0
 
-  # Save cursor position before first draw
-  printf '\033[s'
-
-  _cdwt_draw() {
-    printf '\033[u\033[J'
-    printf "\033[2m  ↑↓ navigate · enter to open\033[0m\n"
-    for (( i=1; i<=total; i++ )); do
-      if (( i == idx )); then
-        printf "\033[1;32m  ▶  %s\033[0m\n" "${names[$i]}"
-      else
-        printf "\033[2m     %s\033[0m\n" "${names[$i]}"
-      fi
-    done
-  }
-
-  _cdwt_draw
-
-  while true; do
-    local key rest
-    IFS= read -rs -k1 key
-    if [[ "$key" == $'\e' ]]; then
-      IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
-      key="${key}${rest}"
-    fi
-
-    case "$key" in
-      $'\e[A') idx=$(( idx == 1 ? total : idx - 1 )) ;;
-      $'\e[B') idx=$(( idx == total ? 1 : idx + 1 )) ;;
-      $'\n'|$'\r')
-        printf '\033[u\033[J'
-        printf "\033[1m  → %s\033[0m\n" "${names[$idx]}"
-        break
-        ;;
-      $'\x03')
-        printf '\033[u\033[J'
-        unfunction _cdwt_draw
-        return 0
-        ;;
-    esac
-
-    _cdwt_draw
-  done
-
-  unfunction _cdwt_draw
-  cd "$dir/${names[$idx]}" || return 1
+  local name="${items[$REPLY]%%$'\t'*}"
+  printf '\033[1m→ %s\033[0m\n' "$name"
+  cd "$dir/$name" || return 1
 }
 
 rmwt() {
@@ -560,67 +591,18 @@ rmwt() {
     return 1
   fi
 
-  local -a names
-  for d in "$dir"/*/; do
-    [ -d "$d" ] && names+=("$(basename "${d%/}")")
-  done
+  local -a items
+  items=("${(@f)$(_wt_select_items "$dir")}")
 
-  if [ ${#names[@]} -eq 0 ]; then
+  if [ -z "${items[1]}" ]; then
     echo "No worktrees found in $dir"
     return 1
   fi
 
-  local idx=1
-  local total=${#names[@]}
-  local i
-  local selected=""
+  _wt_select "↑↓ move · enter remove · q cancel" 31 "${items[@]}" || return 0
 
-  printf '\033[s'
-
-  _rmwt_draw() {
-    printf '\033[u\033[J'
-    printf "\033[2m  ↑↓ navigate · enter to remove\033[0m\n"
-    for (( i=1; i<=total; i++ )); do
-      if (( i == idx )); then
-        printf "\033[1;31m  ▶  %s\033[0m\n" "${names[$i]}"
-      else
-        printf "\033[2m     %s\033[0m\n" "${names[$i]}"
-      fi
-    done
-  }
-
-  _rmwt_draw
-
-  while true; do
-    local key rest
-    IFS= read -rs -k1 key
-    if [[ "$key" == $'\e' ]]; then
-      IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
-      key="${key}${rest}"
-    fi
-
-    case "$key" in
-      $'\e[A') idx=$(( idx == 1 ? total : idx - 1 )) ;;
-      $'\e[B') idx=$(( idx == total ? 1 : idx + 1 )) ;;
-      $'\n'|$'\r')
-        selected="${names[$idx]}"
-        printf '\033[u\033[J'
-        printf "\033[1;31m  ✗ %s\033[0m\n" "$selected"
-        break
-        ;;
-      $'\x03')
-        printf '\033[u\033[J'
-        unfunction _rmwt_draw
-        return 0
-        ;;
-    esac
-
-    _rmwt_draw
-  done
-
-  unfunction _rmwt_draw
-
-  [ -z "$selected" ] && return 0
+  local selected="${items[$REPLY]%%$'\t'*}"
+  printf '\033[1;31m✗ %s\033[0m\n' "$selected"
 
   local selected_path="$dir/$selected"
 
