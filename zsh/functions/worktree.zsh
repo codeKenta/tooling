@@ -393,18 +393,24 @@ _wt_clean() {
 
   unfunction _wt_clean_draw
 
-  local -a to_remove forced_names
+  local -a to_remove forced_names risky_paths risky_names
   local -A force
+  local p
   for (( i=1; i<=total; i++ )); do
     (( selected[i] )) || continue
-    to_remove+=("${paths[$i]}")
     if [[ "${labels[$i]}" == (merged|squash-merged)" + changes" ]]; then
       force[${paths[$i]}]=1
       forced_names+=("${names[$i]}")
+    elif [[ "${labels[$i]}" == *" + changes" ]]; then
+      # Unmerged with changes: only removed if explicitly confirmed below.
+      risky_paths+=("${paths[$i]}")
+      risky_names+=("${names[$i]}  (${labels[$i]})")
+      continue
     fi
+    to_remove+=("${paths[$i]}")
   done
 
-  if (( ${#to_remove} == 0 )); then
+  if (( ${#to_remove} + ${#risky_paths} == 0 )); then
     echo "Nothing selected"
     return 0
   fi
@@ -414,6 +420,23 @@ _wt_clean() {
     printf '     %s\n' "${forced_names[@]}"
   fi
 
+  if (( ${#risky_paths} > 0 )); then
+    echo "⚠️  NOT merged — uncommitted changes are lost if forced:"
+    printf '     %s\n' "${risky_names[@]}"
+    if read -q "?Force-remove these too? [y/N] "; then
+      for p in "${risky_paths[@]}"; do
+        force[$p]=1
+        to_remove+=("$p")
+      done
+    fi
+    echo
+  fi
+
+  if (( ${#to_remove} == 0 )); then
+    echo "Nothing to remove"
+    return 0
+  fi
+
   if ! read -q "?Remove ${#to_remove} worktree(s)? Branches are kept. [y/N] "; then
     echo
     echo "Cancelled"
@@ -421,7 +444,7 @@ _wt_clean() {
   fi
   echo
 
-  local free_before free_after removed=0 p
+  local free_before free_after removed=0
   free_before="$(df -k "$main" | awk 'NR==2 {print $4}')"
 
   # Reverse sort puts nested worktrees before the worktree that contains them.
@@ -430,11 +453,15 @@ _wt_clean() {
     name="${name#$main/}"
     if git worktree list --porcelain | grep -qF "worktree $p/"; then
       echo "⏭ skipped $name (contains another worktree)"
-    elif git worktree remove ${force[$p]:+--force} "$p"; then
-      echo "🧹 removed $name${force[$p]:+ (forced)}"
+      continue
+    fi
+    # Deleting node_modules takes a while; show what's in progress.
+    printf '⏳ removing %s…' "$name"
+    if git worktree remove ${force[$p]:+--force} "$p"; then
+      printf '\r\033[K🧹 removed %s%s\n' "$name" "${force[$p]:+ (forced)}"
       (( removed++ ))
     else
-      echo "❌ failed $name"
+      printf '\r\033[K❌ failed %s\n' "$name"
     fi
   done
 
