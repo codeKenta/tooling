@@ -61,8 +61,8 @@ sync-envs() {
 }
 
 prepare-worktree() {
-  local do_install=false
-  [[ "$1" == "-i" ]] && do_install=true
+  local do_install=true
+  [[ "$1" == "--skip-install" ]] && do_install=false
 
   if $do_install; then
     pnpm install && sync-envs && set-path
@@ -99,7 +99,7 @@ wt() {
 
   case "$1" in
     new)
-      local do_install=false
+      local -a prepare_args=()
       local branch=""
       local base=""
       local -a pos_args=()
@@ -107,7 +107,8 @@ wt() {
       local arg
       for arg in "${@:2}"; do
         case "$arg" in
-          -i) do_install=true ;;
+          --skip-install) prepare_args=(--skip-install) ;;
+          -i) ;; # install is the default now; accepted so old habits don't become a branch name
           *) pos_args+=("$arg") ;;
         esac
       done
@@ -116,7 +117,7 @@ wt() {
       base="${pos_args[2]:-$BASE_BRANCH}"
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt new [-i] <branch-name> [base-branch]"
+        echo "Usage: wt new [--skip-install] <branch-name> [base-branch]"
         return 1
       fi
 
@@ -138,11 +139,7 @@ wt() {
       cd "$dir" || return 1
 
       if [ "$REPO_NAME" = "shared-online-capabilities" ]; then
-        if $do_install; then
-          prepare-worktree -i
-        else
-          prepare-worktree
-        fi
+        prepare-worktree "${prepare_args[@]}"
       fi
 
       echo "✅ Created worktree:"
@@ -152,19 +149,20 @@ wt() {
       ;;
 
     existing)
-      local do_install=false
+      local -a prepare_args=()
       local branch=""
 
       local arg
       for arg in "${@:2}"; do
         case "$arg" in
-          -i) do_install=true ;;
+          --skip-install) prepare_args=(--skip-install) ;;
+          -i) ;; # install is the default now; accepted so old habits don't become a branch name
           *) [ -z "$branch" ] && branch="$arg" ;;
         esac
       done
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt existing [-i] <branch-name>"
+        echo "Usage: wt existing [--skip-install] <branch-name>"
         return 1
       fi
 
@@ -180,11 +178,7 @@ wt() {
       cd "$dir" || return 1
 
       if [ "$REPO_NAME" = "shared-online-capabilities" ]; then
-        if $do_install; then
-          prepare-worktree -i
-        else
-          prepare-worktree
-        fi
+        prepare-worktree "${prepare_args[@]}"
       fi
 
       echo "✅ Added existing branch worktree:"
@@ -229,8 +223,8 @@ wt() {
 
     *)
       echo "Usage:"
-      echo "  wt new [-i] <branch-name> [base-branch]"
-      echo "  wt existing [-i] <branch-name>"
+      echo "  wt new [--skip-install] <branch-name> [base-branch]"
+      echo "  wt existing [--skip-install] <branch-name>"
       echo "  wt ls"
       echo "  wt rm <branch-name>"
       echo "  wt cd <branch-name>"
