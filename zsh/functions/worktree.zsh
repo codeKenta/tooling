@@ -221,6 +221,11 @@ wt() {
       cd "$REPO_WORKTREES_DIR/$safe_branch" || return 1
       ;;
 
+    clean)
+      cd "$MAIN" || return 1
+      _wt_clean "$MAIN" "origin/$BASE_BRANCH" "$REPO_WORKTREES_DIR"
+      ;;
+
     *)
       echo "Usage:"
       echo "  wt new [--skip-install] <branch-name> [base-branch]"
@@ -228,8 +233,207 @@ wt() {
       echo "  wt ls"
       echo "  wt rm <branch-name>"
       echo "  wt cd <branch-name>"
+      echo "  wt clean"
       ;;
   esac
+}
+
+# Prints "<preselect 0|1>\t<label>" for one worktree: does its branch look finished?
+# Must run inside the repo.
+_wt_clean_state() {
+  local wt_path="$1" branch="$2" base="$3"
+  local preselect=0 label
+
+  if [ -z "$branch" ]; then
+    label="detached"
+  else
+    local upstream track
+    upstream="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$branch")"
+    track="$(git for-each-ref --format='%(upstream:track)' "refs/heads/$branch")"
+
+    if [ "$(git rev-list --count "$base..$branch" 2>/dev/null)" = "0" ]; then
+      # New branches track the base until first push, so zero commits there isn't "merged".
+      if [ -z "$upstream" ] || [ "$upstream" = "$base" ]; then
+        label="no commits"
+      else
+        preselect=1 label="merged"
+      fi
+    else
+      # Squash merge: base contains a commit with the same diff as the whole branch.
+      local squashed
+      squashed="$(git commit-tree "$branch^{tree}" -p "$(git merge-base "$base" "$branch")" -m wt-clean 2>/dev/null)"
+      if [ -n "$squashed" ] && [[ "$(git cherry "$base" "$squashed")" == -* ]]; then
+        preselect=1 label="squash-merged"
+      elif [ "$track" = "[gone]" ]; then
+        preselect=1 label="remote gone"
+      else
+        label="active"
+      fi
+    fi
+  fi
+
+  if [ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null | head -1)" ]; then
+    preselect=0 label="$label + changes"
+  fi
+
+  printf '%s\t%s\n' "$preselect" "$label"
+}
+
+# Interactive multi-select removal of finished worktrees, then pnpm store prune.
+_wt_clean() {
+  setopt localoptions noxtrace
+
+  local main="$1" base="$2" wt_root="$3"
+
+  git fetch --prune --quiet origin
+  git worktree prune
+
+  local -a paths branches
+  local line wt_path="" branch=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt_path="${line#worktree }"; branch="" ;;
+      "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
+      "")
+        if [ -n "$wt_path" ] && [ "$wt_path" != "$main" ]; then
+          paths+=("$wt_path")
+          branches+=("$branch")
+        fi
+        wt_path=""
+        ;;
+    esac
+  done < <(git worktree list --porcelain; echo)
+
+  local total=${#paths[@]}
+  if (( total == 0 )); then
+    echo "No worktrees to clean"
+    return 0
+  fi
+
+  echo "🔍 Checking $total worktrees…"
+
+  local -a names labels ages selected
+  local i state name nw=0 lw=0 aw=0
+  for (( i=1; i<=total; i++ )); do
+    state="$(_wt_clean_state "${paths[$i]}" "${branches[$i]}" "$base")"
+    selected+=("${state%%$'\t'*}")
+    labels+=("${state#*$'\t'}")
+    ages+=("$(git -C "${paths[$i]}" log -1 --format=%cr 2>/dev/null)")
+    name="${paths[$i]#$wt_root/}"
+    name="${name#$main/}"
+    names+=("$name")
+    (( ${#name} > nw )) && nw=${#name}
+    (( ${#labels[$i]} > lw )) && lw=${#labels[$i]}
+    (( ${#ages[$i]} > aw )) && aw=${#ages[$i]}
+  done
+
+  # Keep each row on one terminal line so redraws stay aligned.
+  local max_nw=$(( ${COLUMNS:-120} - 1 - 6 - 2 - lw - 2 - aw ))
+  (( max_nw < 12 )) && max_nw=12
+  (( nw > max_nw )) && nw=$max_nw
+
+  local idx=1 drawn=0
+
+  _wt_clean_draw() {
+    (( drawn )) && printf '\033[%dA' $(( total + 1 ))
+    drawn=1
+    printf '\033[J'
+    printf "\033[2m  ↑↓ move · space toggle · a all/none · enter continue · q cancel\033[0m\n"
+    local j n mark color
+    for (( j=1; j<=total; j++ )); do
+      n="${names[$j]}"
+      (( ${#n} > nw )) && n="${n[1,nw-1]}…"
+      (( selected[j] )) && mark="[x]" || mark="[ ]"
+      case "${labels[$j]}" in
+        *changes) color=31 ;;
+        merged|squash-merged|"remote gone") color=32 ;;
+        *) color=33 ;;
+      esac
+      if (( j == idx )); then
+        printf "\033[1m▶ %s %-*s\033[0m  \033[%sm%-*s\033[0m  \033[2m%s\033[0m\n" "$mark" "$nw" "$n" "$color" "$lw" "${labels[$j]}" "${ages[$j]}"
+      else
+        printf "  %s %-*s  \033[%sm%-*s\033[0m  \033[2m%s\033[0m\n" "$mark" "$nw" "$n" "$color" "$lw" "${labels[$j]}" "${ages[$j]}"
+      fi
+    done
+  }
+
+  _wt_clean_draw
+
+  local key rest
+  while true; do
+    rest=""
+    IFS= read -rs -k1 key
+    if [[ "$key" == $'\e' ]]; then
+      IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
+      key="${key}${rest}"
+    fi
+
+    case "$key" in
+      $'\e[A'|k) idx=$(( idx == 1 ? total : idx - 1 )) ;;
+      $'\e[B'|j) idx=$(( idx == total ? 1 : idx + 1 )) ;;
+      ' ') (( selected[idx] = 1 - selected[idx] )) ;;
+      a)
+        local all=1 v
+        for v in "${selected[@]}"; do (( v )) || all=0; done
+        for (( i=1; i<=total; i++ )); do (( selected[i] = 1 - all )); done
+        ;;
+      $'\n'|$'\r') break ;;
+      q|$'\e'|$'\x03')
+        printf '\033[%dA\033[J' $(( total + 1 ))
+        unfunction _wt_clean_draw
+        echo "Cancelled"
+        return 0
+        ;;
+    esac
+
+    _wt_clean_draw
+  done
+
+  unfunction _wt_clean_draw
+
+  local -a to_remove
+  for (( i=1; i<=total; i++ )); do
+    (( selected[i] )) && to_remove+=("${paths[$i]}")
+  done
+
+  if (( ${#to_remove} == 0 )); then
+    echo "Nothing selected"
+    return 0
+  fi
+
+  if ! read -q "?Remove ${#to_remove} worktree(s)? Branches are kept. [y/N] "; then
+    echo
+    echo "Cancelled"
+    return 0
+  fi
+  echo
+
+  local free_before free_after removed=0 p
+  free_before="$(df -k "$main" | awk 'NR==2 {print $4}')"
+
+  # Reverse sort puts nested worktrees before the worktree that contains them.
+  for p in "${(@On)to_remove}"; do
+    name="${p#$wt_root/}"
+    name="${name#$main/}"
+    if git worktree list --porcelain | grep -qF "worktree $p/"; then
+      echo "⏭ skipped $name (contains another worktree)"
+    elif git worktree remove "$p"; then
+      echo "🧹 removed $name"
+      (( removed++ ))
+    else
+      echo "❌ failed $name"
+    fi
+  done
+
+  git worktree prune
+
+  if (( removed > 0 )) && [ -f "$main/pnpm-lock.yaml" ] && command -v pnpm >/dev/null; then
+    echo "🧹 Pruning pnpm store…"
+    pnpm store prune >/dev/null 2>&1 || echo "⚠️  pnpm store prune failed"
+  fi
+
+  free_after="$(df -k "$main" | awk 'NR==2 {print $4}')"
+  printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( (free_after - free_before) / 1048576.0 ))
 }
 
 cdwt() {
