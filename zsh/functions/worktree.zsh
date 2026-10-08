@@ -273,7 +273,9 @@ _wt_clean_state() {
   fi
 
   if [ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null | head -1)" ]; then
-    preselect=0 label="$label + changes"
+    # Merged work is in the base, so leftovers there get force-removed. Anything else is protected.
+    [[ "$label" == (merged|squash-merged) ]] || preselect=0
+    label="$label + changes"
   fi
 
   printf '%s\t%s\n' "$preselect" "$label"
@@ -391,14 +393,25 @@ _wt_clean() {
 
   unfunction _wt_clean_draw
 
-  local -a to_remove
+  local -a to_remove forced_names
+  local -A force
   for (( i=1; i<=total; i++ )); do
-    (( selected[i] )) && to_remove+=("${paths[$i]}")
+    (( selected[i] )) || continue
+    to_remove+=("${paths[$i]}")
+    if [[ "${labels[$i]}" == (merged|squash-merged)" + changes" ]]; then
+      force[${paths[$i]}]=1
+      forced_names+=("${names[$i]}")
+    fi
   done
 
   if (( ${#to_remove} == 0 )); then
     echo "Nothing selected"
     return 0
+  fi
+
+  if (( ${#forced_names} > 0 )); then
+    echo "⚠️  Merged, but uncommitted changes will be discarded:"
+    printf '     %s\n' "${forced_names[@]}"
   fi
 
   if ! read -q "?Remove ${#to_remove} worktree(s)? Branches are kept. [y/N] "; then
@@ -417,8 +430,8 @@ _wt_clean() {
     name="${name#$main/}"
     if git worktree list --porcelain | grep -qF "worktree $p/"; then
       echo "⏭ skipped $name (contains another worktree)"
-    elif git worktree remove "$p"; then
-      echo "🧹 removed $name"
+    elif git worktree remove ${force[$p]:+--force} "$p"; then
+      echo "🧹 removed $name${force[$p]:+ (forced)}"
       (( removed++ ))
     else
       echo "❌ failed $name"
@@ -433,7 +446,9 @@ _wt_clean() {
   fi
 
   free_after="$(df -k "$main" | awk 'NR==2 {print $4}')"
-  printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( (free_after - free_before) / 1048576.0 ))
+  local freed_kb=$(( free_after - free_before ))
+  (( freed_kb < 0 )) && freed_kb=0  # free space drifts on its own; never report negative
+  printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( freed_kb / 1048576.0 ))
 }
 
 cdwt() {
