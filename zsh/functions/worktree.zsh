@@ -480,6 +480,7 @@ _wt_clean() {
 
 # Single-select picker used by cdwt and rmwt.
 # Usage: _wt_select <hint> <ansi-color> <"name<TAB>detail">...
+# An empty item draws a divider that navigation skips.
 # Sets REPLY to the chosen index; returns 1 if cancelled.
 _wt_select() {
   setopt localoptions noxtrace
@@ -500,7 +501,7 @@ _wt_select() {
   (( max_w < 20 )) && max_w=20
   (( w > max_w )) && w=$max_w
 
-  local total=${#names} idx=1 drawn=0 cancelled=0 key rest i n
+  local total=${#names} idx=1 drawn=0 cancelled=0 step key rest i n
 
   printf '\033[?25l'
   trap 'printf "\033[?25h"' EXIT
@@ -512,7 +513,9 @@ _wt_select() {
     for (( i=1; i<=total; i++ )); do
       n="${names[$i]}"
       (( ${#n} > w )) && n="${n[1,w-1]}…"
-      if (( i == idx )); then
+      if [ -z "$n" ]; then
+        printf '\033[2m  %s\033[0m\n' "${(l:w::─:)}"
+      elif (( i == idx )); then
         printf '\033[1;%sm▶ %-*s\033[0m  \033[2m%s\033[0m\n' "$color" "$w" "$n" "${details[$i]}"
       else
         printf '  %-*s  \033[2m%s\033[0m\n' "$w" "$n" "${details[$i]}"
@@ -526,12 +529,19 @@ _wt_select() {
       key="${key}${rest}"
     fi
 
+    step=0
     case "$key" in
-      $'\e[A'|k) idx=$(( idx == 1 ? total : idx - 1 )) ;;
-      $'\e[B'|j) idx=$(( idx == total ? 1 : idx + 1 )) ;;
+      $'\e[A'|k) step=-1 ;;
+      $'\e[B'|j) step=1 ;;
       $'\n'|$'\r') break ;;
       q|$'\e'|$'\x03') cancelled=1; break ;;
     esac
+
+    # Wrap around and skip dividers.
+    while (( step )); do
+      idx=$(( (idx - 1 + step + total) % total + 1 ))
+      [ -n "${names[$idx]}" ] && break
+    done
   done
 
   printf '\033[%dA\033[J' $(( total + 1 ))
@@ -542,9 +552,8 @@ _wt_select() {
 # Lists worktree dirs under $1 as "name<TAB>detail" for _wt_select.
 _wt_select_items() {
   local dir="$1" d name branch age
-  for d in "$dir"/*/; do
-    [ -d "$d" ] || continue
-    name="$(basename "${d%/}")"
+  for d in "$dir"/*(N/); do
+    name="$(basename "$d")"
     branch="$(git -C "$d" branch --show-current 2>/dev/null)"
     age="$(git -C "$d" log -1 --format=%cr 2>/dev/null)"
     if [ -n "$branch" ] && [ "${branch//\//-}" != "$name" ]; then
@@ -559,25 +568,31 @@ cdwt() {
   setopt localoptions noxtrace
 
   local dir="$HOME/Projects/worktrees/shared-online-capabilities"
+  local main_repo="$HOME/Projects/shared-online-capabilities"
 
-  if [ ! -d "$dir" ]; then
-    echo "Directory not found: $dir"
+  if [ ! -d "$main_repo" ]; then
+    echo "Directory not found: $main_repo"
     return 1
   fi
 
-  local -a items
-  items=("${(@f)$(_wt_select_items "$dir")}")
-
-  if [ -z "${items[1]}" ]; then
-    echo "No worktrees found in $dir"
-    return 1
-  fi
+  # Main repo first (labelled with its checked-out branch), then a divider and the worktrees.
+  local main_branch
+  main_branch="$(git -C "$main_repo" branch --show-current 2>/dev/null)"
+  local -a items wt_items
+  items=("$(basename "$main_repo") (${main_branch:-detached})"$'\t'"$(git -C "$main_repo" log -1 --format=%cr 2>/dev/null)")
+  wt_items=("${(@f)$(_wt_select_items "$dir")}")
+  [ -n "${wt_items[1]}" ] && items+=("" "${wt_items[@]}")
 
   _wt_select "↑↓ move · enter open · q cancel" 32 "${items[@]}" || return 0
 
   local name="${items[$REPLY]%%$'\t'*}"
   printf '\033[1m→ %s\033[0m\n' "$name"
-  cd "$dir/$name" || return 1
+
+  if (( REPLY == 1 )); then
+    cd "$main_repo" || return 1
+  else
+    cd "$dir/$name" || return 1
+  fi
 }
 
 rmwt() {
