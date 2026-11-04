@@ -447,12 +447,14 @@ _wt_clean() {
     return 0
   fi
 
-  if ! read -q "?Remove ${#to_remove} worktree(s)? Branches are kept. [y/N] "; then
-    echo
+  # Default yes: Enter or y confirms; any other key cancels.
+  local reply
+  read -k 1 "reply?Remove ${#to_remove} worktree(s)? Branches are kept. [Y/n] "
+  [[ "$reply" != $'\n' ]] && echo
+  if [[ "$reply" != $'\n' && "$reply" != [yY] ]]; then
     echo "Cancelled"
     return 0
   fi
-  echo
 
   local free_before free_after removed=0
   free_before="$(df -k "$main" | awk 'NR==2 {print $4}')"
