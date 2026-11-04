@@ -12,7 +12,7 @@ exec zsh
 ## Layout
 
 - `zsh/init.zsh` — entry point; sources every `zsh/functions/*.zsh`
-- `zsh/functions/worktree.zsh` — `wt` (new, existing, ls, rm, cd, clean), `cdwt`, `rmwt`, `prepare-worktree`, `sync-envs`, `set-path`
+- `zsh/functions/worktree.zsh` — `wt` (new, existing, ls, rm, cd [interactive without a branch], clean), `cdwt`, `rmwt`, `prepare-worktree`, `sync-envs`, `set-path`
 
 Add new functions by dropping a `*.zsh` file into `zsh/functions/`. Edits take effect in new shells (or `source ~/.zshrc`).
 

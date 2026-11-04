@@ -223,8 +223,8 @@ wt() {
       local branch="$2"
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt cd <branch-name>"
-        return 1
+        _wt_cd_pick "$MAIN" "$REPO_WORKTREES_DIR"
+        return
       fi
 
       local safe_branch="${branch//\//-}"
@@ -242,7 +242,7 @@ wt() {
       echo "  wt existing [--skip-install] <branch-name>"
       echo "  wt ls"
       echo "  wt rm <branch-name>"
-      echo "  wt cd <branch-name>"
+      echo "  wt cd [branch-name]   (no branch: pick interactively)"
       echo "  wt clean"
       ;;
   esac
@@ -580,10 +580,15 @@ _wt_select_items() {
 }
 
 cdwt() {
+  _wt_cd_pick "$HOME/Projects/shared-online-capabilities" "$HOME/Projects/worktrees/shared-online-capabilities"
+}
+
+# Interactive cd: main repo row, divider, then each worktree dir under $2.
+# Usage: _wt_cd_pick <main-repo> <worktrees-dir>
+_wt_cd_pick() {
   setopt localoptions noxtrace
 
-  local dir="$HOME/Projects/worktrees/shared-online-capabilities"
-  local main_repo="$HOME/Projects/shared-online-capabilities"
+  local main_repo="$1" dir="$2"
 
   if [ ! -d "$main_repo" ]; then
     echo "Directory not found: $main_repo"
