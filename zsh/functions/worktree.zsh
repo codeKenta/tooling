@@ -33,14 +33,24 @@ sync-envs() {
   echo "🔁 Syncing env files from:"
   echo "   $OLD_ROOT → $NEW_ROOT"
 
+  # Directories to skip entirely. Worktrees nested inside MAIN are pruned so their
+  # env files aren't copied over: the usual locations by name (covers stale or
+  # unregistered ones), plus every registered worktree under MAIN.
+  local -a prune=(
+    -name node_modules -o -name dist -o -name .nx -o -name .git
+    -o -path "$OLD_ROOT/.worktrees" -o -path "$OLD_ROOT/.claude/worktrees"
+  )
+  local wt
+  while IFS= read -r wt; do
+    [[ "$wt" == "$OLD_ROOT"/* ]] && prune+=( -o -path "$wt" )
+  done < <(git -C "$OLD_ROOT" worktree list --porcelain | sed -n 's/^worktree //p')
+
   find "$OLD_ROOT" \
+    \( "${prune[@]}" \) -prune -o \
     -type f \
     \( -name ".env" -o -name ".env.*" -o -name "*.env" \) \
     ! -name "*.example" \
-    ! -path "*/node_modules/*" \
-    ! -path "*/dist/*" \
-    ! -path "*/.nx/*" \
-    ! -path "*/.git/*" \
+    -print \
     | while read -r src; do
 
       local rel="${src#$OLD_ROOT/}"
