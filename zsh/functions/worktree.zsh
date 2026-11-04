@@ -433,13 +433,16 @@ _wt_clean() {
   if (( ${#risky_paths} > 0 )); then
     echo "⚠️  NOT merged — uncommitted changes are lost if forced:"
     printf '     %s\n' "${risky_names[@]}"
-    if read -q "?Force-remove these too? [y/N] "; then
+    # Default yes: Enter or y confirms; any other key skips them.
+    local force_reply
+    read -k 1 "force_reply?Force-remove these too? [Y/n] "
+    [[ "$force_reply" != $'\n' ]] && echo
+    if [[ "$force_reply" == $'\n' || "$force_reply" == [yY] ]]; then
       for p in "${risky_paths[@]}"; do
         force[$p]=1
         to_remove+=("$p")
       done
     fi
-    echo
   fi
 
   if (( ${#to_remove} == 0 )); then
