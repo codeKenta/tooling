@@ -1,32 +1,225 @@
+# Git worktree helpers that work for any repo.
+#
+# Worktrees live in $WT_DIR/<repo-name>/<branch>. WT_DIR comes from the config
+# file (${XDG_CONFIG_HOME:-~/.config}/wt/config), written by first-run setup or
+# `wt setup`. The config is plain zsh, so it can also define a hook:
+#
+#   wt_post_create() {   # runs inside a new worktree; $1 = repo name, $2 = main repo path
+#     ...
+#   }
+
+_wt_config_file() {
+  print -r -- "${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"
+}
+
+# Loads the config, running first-time setup if WT_DIR isn't set yet.
+_wt_load_config() {
+  local f
+  f="$(_wt_config_file)"
+  [ -f "$f" ] && source "$f"
+  [ -n "${WT_DIR:-}" ] || _wt_setup
+}
+
+# Asks where worktrees should live, offers to create the folder, and saves it.
+_wt_setup() {
+  local f
+  f="$(_wt_config_file)"
+
+  if [[ ! -t 0 ]]; then
+    echo "❌ wt is not set up. Run 'wt setup' in an interactive shell, or write WT_DIR=... to $f"
+    return 1
+  fi
+
+  local default="${WT_DIR:-}"
+  if [ -z "$default" ]; then
+    default="$HOME/worktrees"
+    [ -d "$HOME/Projects/worktrees" ] && default="$HOME/Projects/worktrees"
+  fi
+
+  echo "🛠  wt setup: pick the folder where worktrees are created."
+  echo "   Each repo gets its own subfolder: <folder>/<repo>/<branch>"
+
+  local dir="${(D)default}"
+  vared -p "Worktree folder (tab completes): " dir || return 1
+  dir="${dir/#\~/$HOME}"
+  if [ -z "$dir" ]; then
+    echo "Cancelled"
+    return 1
+  fi
+  dir="${dir:a}"
+
+  if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    echo "❌ $dir exists and is not a folder"
+    return 1
+  fi
+
+  if [ ! -d "$dir" ]; then
+    # Default yes: Enter or y creates it; any other key cancels.
+    local reply
+    read -k 1 "reply?${(D)dir} does not exist. Create it? [Y/n] "
+    [[ "$reply" != $'\n' ]] && echo
+    if [[ "$reply" != $'\n' && "$reply" != [yY] ]]; then
+      echo "Cancelled"
+      return 1
+    fi
+    mkdir -p "$dir" || return 1
+  fi
+
+  # Replace only the WT_DIR line so hooks and other settings in the file survive.
+  mkdir -p "${f:h}" || return 1
+  local -a lines
+  [ -f "$f" ] && lines=("${(@f)$(grep -v '^WT_DIR=' "$f")}")
+  print -rl -- "WT_DIR=${(qq)dir}" "${lines[@]}" > "$f"
+
+  WT_DIR="$dir"
+  echo "✅ Worktrees go in ${(D)dir} (saved to ${(D)f})"
+}
+
+# Prints the main worktree path of the repo containing $1 (default: cwd).
+_wt_main_of() {
+  git -C "${1:-.}" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p'
+}
+
+# Prints the main repo path for a repo folder under $WT_DIR.
+_wt_main_for_dir() {
+  local d="$1" m wt
+
+  if [ -f "$d/.wt-main" ]; then
+    m="$(<"$d/.wt-main")"
+    if [ -d "$m" ] && git -C "$m" rev-parse --git-dir >/dev/null 2>&1; then
+      print -r -- "$m"
+      return 0
+    fi
+  fi
+
+  # No marker (folder made before it existed): ask any worktree inside.
+  # The .git check stops git from walking up into a parent repo.
+  for wt in "$d"/*(N/); do
+    [ -e "$wt/.git" ] || continue
+    m="$(_wt_main_of "$wt")"
+    if [ -n "$m" ]; then
+      print -r -- "$m"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Picker over the repos that have a folder in $WT_DIR. Sets REPLY to the main repo path.
+_wt_pick_repo() {
+  local -a items mains
+  local d m
+  for d in "$WT_DIR"/*(N/); do
+    m="$(_wt_main_for_dir "$d")" || continue
+    items+=("${d:t}"$'\t'"${(D)m}")
+    mains+=("$m")
+  done
+
+  if (( ${#mains} == 0 )); then
+    echo "❌ Not inside a git repository, and no repos found in ${(D)WT_DIR}"
+    echo "   cd into a repo and run wt there first."
+    return 1
+  fi
+
+  echo "Not inside a git repository — pick one:"
+  _wt_select "↑↓ move · enter select · q cancel" 36 "${items[@]}" || return 1
+  REPLY="${mains[$REPLY]}"
+}
+
+# Sets the caller's MAIN, REPO_NAME and REPO_WORKTREES_DIR: from the current repo,
+# or from a picker when run outside one.
+_wt_resolve_repo() {
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    MAIN="$(_wt_main_of)"
+  else
+    _wt_pick_repo || return 1
+    MAIN="$REPLY"
+  fi
+
+  REPO_NAME="${MAIN:t}"
+  REPO_WORKTREES_DIR="$WT_DIR/$REPO_NAME"
+
+  # Remember the main repo so the picker can find it from anywhere later.
+  [ -d "$REPO_WORKTREES_DIR" ] && print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
+  return 0
+}
+
+_wt_has_origin() {
+  git -C "$1" remote get-url origin >/dev/null 2>&1
+}
+
+# Prints the default branch (main, master, …) of the repo at $1.
+_wt_default_branch() {
+  local main="$1" ref b
+
+  if _wt_has_origin "$main"; then
+    ref="$(git -C "$main" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)"
+    if [ -n "$ref" ]; then
+      print -r -- "${ref#origin/}"
+      return 0
+    fi
+
+    # origin/HEAD isn't set (e.g. repo was git init'ed, not cloned): ask the remote and cache it.
+    ref="$(git -C "$main" remote show origin 2>/dev/null | sed -n 's/^ *HEAD branch: //p')"
+    if [ -n "$ref" ] && [ "$ref" != "(unknown)" ]; then
+      git -C "$main" remote set-head origin "$ref" >/dev/null 2>&1
+      print -r -- "$ref"
+      return 0
+    fi
+
+    for b in main master; do
+      if git -C "$main" show-ref --verify --quiet "refs/remotes/origin/$b"; then
+        print -r -- "$b"
+        return 0
+      fi
+    done
+  fi
+
+  for b in main master; do
+    if git -C "$main" show-ref --verify --quiet "refs/heads/$b"; then
+      print -r -- "$b"
+      return 0
+    fi
+  done
+
+  echo "❌ Could not work out the default branch of $main" >&2
+  return 1
+}
+
+# Prints the ref to branch from: origin/<branch> when there's an origin, else the local branch.
+_wt_base_ref() {
+  if _wt_has_origin "$1"; then
+    print -r -- "origin/$2"
+  else
+    print -r -- "$2"
+  fi
+}
+
+# Copies gitignored env files from the main repo into the current worktree,
+# rewriting the main repo path to the worktree path. Run from the worktree root.
 sync-envs() {
   # err_return (not errexit): errexit would kill the interactive shell on failure.
   # localoptions restores the caller's options when the function returns.
   setopt localoptions err_return no_unset pipe_fail
 
-  local MAIN="$HOME/Projects/shared-online-capabilities"
-
-  if [ ! -d "$MAIN" ]; then
-    echo "❌ MAIN path does not exist: $MAIN"
+  local OLD_ROOT NEW_ROOT
+  if ! NEW_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+    echo "❌ Not inside a git repository"
     return 1
   fi
+  OLD_ROOT="$(_wt_main_of)"
 
-  if [ ! -f "pnpm-workspace.yaml" ]; then
-    echo "❌ Run this from the monorepo root"
+  if [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
+    echo "❌ This is the main repo; run sync-envs from a worktree"
     return 1
   fi
-
-  local OLD_ROOT
-  local NEW_ROOT
-
-  OLD_ROOT="$(cd "$MAIN" && pwd)"
-  NEW_ROOT="$(pwd)"
 
   echo "🔁 Syncing env files from:"
   echo "   $OLD_ROOT → $NEW_ROOT"
 
-  # Directories to skip entirely. Worktrees nested inside MAIN are pruned so their
-  # env files aren't copied over: the usual locations by name (covers stale or
-  # unregistered ones), plus every registered worktree under MAIN.
+  # Directories to skip entirely. Worktrees nested inside the main repo are pruned so
+  # their env files aren't copied over: the usual locations by name (covers stale or
+  # unregistered ones), plus every registered worktree under it.
   local -a prune=(
     -name node_modules -o -name dist -o -name .nx -o -name .git
     -o -path "$OLD_ROOT/.worktrees" -o -path "$OLD_ROOT/.claude/worktrees"
@@ -50,8 +243,7 @@ sync-envs() {
       mkdir -p "$(dirname "$dest")"
 
       if [ ! -e "$dest" ]; then
-        cp "$src" "$dest"
-        sed -i '' "s|$OLD_ROOT|$NEW_ROOT|g" "$dest"
+        sed "s|$OLD_ROOT|$NEW_ROOT|g" "$src" > "$dest"
         echo "✅ copied $rel"
       else
         echo "⏭ skipped $rel"
@@ -61,42 +253,67 @@ sync-envs() {
   echo "🎉 Done"
 }
 
+# Installs JS dependencies with whichever package manager the lockfile points to.
+# Does nothing in repos without one.
+_wt_install() {
+  local pm
+  if [ -f pnpm-lock.yaml ]; then pm=pnpm
+  elif [ -f yarn.lock ]; then pm=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then pm=bun
+  elif [ -f package-lock.json ]; then pm=npm
+  else return 0
+  fi
+
+  if ! command -v "$pm" >/dev/null; then
+    echo "⚠️  Found a $pm lockfile but $pm is not installed; skipping install"
+    return 0
+  fi
+
+  echo "📦 $pm install"
+  "$pm" install
+}
+
+# Gets a fresh worktree ready: install deps, copy env files, then run the
+# user's wt_post_create hook if the config defines one. Run from the worktree root.
 prepare-worktree() {
   local do_install=true
-  [[ "$1" == "--skip-install" ]] && do_install=false
+  [[ "${1:-}" == "--skip-install" ]] && do_install=false
+
+  local main
+  main="$(_wt_main_of)"
 
   if $do_install; then
-    pnpm install && sync-envs && set-path
-  else
-    sync-envs && set-path
+    _wt_install || return 1
+  fi
+  sync-envs || return 1
+
+  if (( $+functions[wt_post_create] )); then
+    wt_post_create "${main:t}" "$main" || return 1
   fi
 }
 
+_wt_usage() {
+  echo "Usage:"
+  echo "  wt new [--skip-install] <branch-name> [base-branch]   (base defaults to the repo's main/master)"
+  echo "  wt existing [--skip-install] <branch-name>"
+  echo "  wt ls"
+  echo "  wt rm [branch-name]   (no branch: pick interactively)"
+  echo "  wt cd [branch-name]   (no branch: pick interactively)"
+  echo "  wt clean"
+  echo "  wt setup              (change the worktree folder)"
+  echo
+  echo "Outside a repo, wt asks which repo in ${(D)${WT_DIR:-<worktree folder>}} to use."
+}
+
 wt() {
-  local WORKTREES_DIR="$HOME/Projects/worktrees"
-
-  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "❌ Not inside a git repository"
-    return 1
-  fi
-
-  local MAIN
-  MAIN="$(git worktree list --porcelain | awk '/^worktree/{print $2; exit}')"
-
-  local REPO_NAME
-  REPO_NAME="$(basename "$MAIN")"
-
-  local REPO_WORKTREES_DIR="$WORKTREES_DIR/$REPO_NAME"
-
-  local BASE_BRANCH
-  case "$REPO_NAME" in
-    shared-online-capabilities)
-      BASE_BRANCH="master"
-      ;;
-    *)
-      BASE_BRANCH="main"
-      ;;
+  case "${1:-}" in
+    setup) _wt_setup; return ;;
+    new|existing|ls|rm|cd|clean) _wt_load_config || return 1 ;;
+    *) _wt_load_config >/dev/null 2>&1; _wt_usage; return ;;
   esac
+
+  local MAIN REPO_NAME REPO_WORKTREES_DIR
+  _wt_resolve_repo || return 1
 
   case "$1" in
     new)
@@ -114,38 +331,48 @@ wt() {
         esac
       done
 
-      branch="${pos_args[1]}"
-      base="${pos_args[2]:-$BASE_BRANCH}"
+      branch="${pos_args[1]:-}"
+      base="${pos_args[2]:-}"
 
       if [ -z "$branch" ]; then
         echo "Usage: wt new [--skip-install] <branch-name> [base-branch]"
         return 1
       fi
 
+      if [ -z "$base" ]; then
+        base="$(_wt_default_branch "$MAIN")" || return 1
+      fi
+
       local safe_branch="${branch//\//-}"
       local dir="$REPO_WORKTREES_DIR/$safe_branch"
 
-      mkdir -p "$REPO_WORKTREES_DIR"
+      mkdir -p "$REPO_WORKTREES_DIR" || return 1
+      print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
 
-      cd "$MAIN" || return 1
-      git fetch origin
+      local base_ref
+      base_ref="$(_wt_base_ref "$MAIN" "$base")"
 
-      if ! git show-ref --verify --quiet "refs/remotes/origin/$base"; then
-        echo "❌ Base branch '$base' does not exist on origin"
+      if _wt_has_origin "$MAIN"; then
+        git -C "$MAIN" fetch origin || return 1
+        if ! git -C "$MAIN" show-ref --verify --quiet "refs/remotes/origin/$base"; then
+          echo "❌ Base branch '$base' does not exist on origin"
+          return 1
+        fi
+        # Fast-forward the local base branch too (fails harmlessly if it's checked out).
+        git -C "$MAIN" branch -f "$base" "$base_ref" 2>/dev/null || true
+      elif ! git -C "$MAIN" show-ref --verify --quiet "refs/heads/$base"; then
+        echo "❌ Base branch '$base' does not exist"
         return 1
       fi
 
-      git branch -f "$base" "origin/$base" 2>/dev/null || true
-      git worktree add -b "$branch" "$dir" "origin/$base"
+      git -C "$MAIN" worktree add -b "$branch" "$dir" "$base_ref" || return 1
       cd "$dir" || return 1
 
-      if [ "$REPO_NAME" = "shared-online-capabilities" ]; then
-        prepare-worktree "${prepare_args[@]}"
-      fi
+      prepare-worktree "${prepare_args[@]}"
 
       echo "✅ Created worktree:"
       echo "   branch: $branch"
-      echo "   base:   $base"
+      echo "   base:   $base_ref"
       echo "   dir:    $dir"
       ;;
 
@@ -170,40 +397,38 @@ wt() {
       local safe_branch="${branch//\//-}"
       local dir="$REPO_WORKTREES_DIR/$safe_branch"
 
-      mkdir -p "$REPO_WORKTREES_DIR"
+      mkdir -p "$REPO_WORKTREES_DIR" || return 1
+      print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
 
-      cd "$MAIN" || return 1
-      git fetch origin
+      _wt_has_origin "$MAIN" && git -C "$MAIN" fetch origin
 
-      git worktree add "$dir" "$branch"
+      git -C "$MAIN" worktree add "$dir" "$branch" || return 1
       cd "$dir" || return 1
 
-      if [ "$REPO_NAME" = "shared-online-capabilities" ]; then
-        prepare-worktree "${prepare_args[@]}"
-      fi
+      prepare-worktree "${prepare_args[@]}"
 
       echo "✅ Added existing branch worktree:"
       echo "$dir"
       ;;
 
     ls)
-      cd "$MAIN" || return 1
-      git worktree list
+      git -C "$MAIN" worktree list
       ;;
 
     rm)
-      local branch="$2"
+      local branch="${2:-}"
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt rm <branch-name>"
-        return 1
+        _wt_rm_pick "$MAIN" "$REPO_WORKTREES_DIR"
+        return
       fi
 
       local safe_branch="${branch//\//-}"
       local dir="$REPO_WORKTREES_DIR/$safe_branch"
 
+      # Step out first in case we're standing in the worktree being removed.
       cd "$MAIN" || return 1
-      git worktree remove "$dir"
+      git worktree remove "$dir" || return 1
       git worktree prune
 
       echo "🧹 Removed worktree:"
@@ -211,7 +436,7 @@ wt() {
       ;;
 
     cd)
-      local branch="$2"
+      local branch="${2:-}"
 
       if [ -z "$branch" ]; then
         _wt_cd_pick "$MAIN" "$REPO_WORKTREES_DIR"
@@ -223,18 +448,10 @@ wt() {
       ;;
 
     clean)
+      local base
+      base="$(_wt_default_branch "$MAIN")" || return 1
       cd "$MAIN" || return 1
-      _wt_clean "$MAIN" "origin/$BASE_BRANCH" "$REPO_WORKTREES_DIR"
-      ;;
-
-    *)
-      echo "Usage:"
-      echo "  wt new [--skip-install] <branch-name> [base-branch]"
-      echo "  wt existing [--skip-install] <branch-name>"
-      echo "  wt ls"
-      echo "  wt rm <branch-name>"
-      echo "  wt cd [branch-name]   (no branch: pick interactively)"
-      echo "  wt clean"
+      _wt_clean "$MAIN" "$(_wt_base_ref "$MAIN" "$base")" "$REPO_WORKTREES_DIR"
       ;;
   esac
 }
@@ -288,7 +505,7 @@ _wt_clean() {
 
   local main="$1" base="$2" wt_root="$3"
 
-  git fetch --prune --quiet origin
+  _wt_has_origin "$main" && git fetch --prune --quiet origin
   git worktree prune
 
   local -a paths branches
@@ -484,7 +701,7 @@ _wt_clean() {
   printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( freed_kb / 1048576.0 ))
 }
 
-# Single-select picker used by cdwt and rmwt.
+# Single-select picker used by the repo, cd and rm pickers.
 # Usage: _wt_select <hint> <ansi-color> <"name<TAB>detail">...
 # An empty item draws a divider that navigation skips.
 # Sets REPLY to the chosen index; returns 1 if cancelled.
@@ -570,10 +787,6 @@ _wt_select_items() {
   done
 }
 
-cdwt() {
-  _wt_cd_pick "$HOME/Projects/shared-online-capabilities" "$HOME/Projects/worktrees/shared-online-capabilities"
-}
-
 # Interactive cd: main repo row, divider, then each worktree dir under $2.
 # Usage: _wt_cd_pick <main-repo> <worktrees-dir>
 _wt_cd_pick() {
@@ -606,21 +819,22 @@ _wt_cd_pick() {
   fi
 }
 
-rmwt() {
+
+# Shortcuts for the interactive pickers of the current repo (or a picked one outside a repo).
+cdwt() { wt cd; }
+rmwt() { wt rm; }
+
+# Interactive removal of one worktree dir under $2.
+# Usage: _wt_rm_pick <main-repo> <worktrees-dir>
+_wt_rm_pick() {
   setopt localoptions noxtrace
 
-  local dir="$HOME/Projects/worktrees/shared-online-capabilities"
-  local main_repo="$HOME/Projects/shared-online-capabilities"
-
-  if [ ! -d "$dir" ]; then
-    echo "Directory not found: $dir"
-    return 1
-  fi
+  local main_repo="$1" dir="$2"
 
   local -a items
-  items=("${(@f)$(_wt_select_items "$dir")}")
+  [ -d "$dir" ] && items=("${(@f)$(_wt_select_items "$dir")}")
 
-  if [ -z "${items[1]}" ]; then
+  if [ -z "${items[1]:-}" ]; then
     echo "No worktrees found in $dir"
     return 1
   fi
@@ -631,6 +845,9 @@ rmwt() {
   printf '\033[1;31m✗ %s\033[0m\n' "$selected"
 
   local selected_path="$dir/$selected"
+
+  # Step out first in case we're standing in the worktree being removed.
+  [[ "$PWD/" == "$selected_path/"* ]] && cd "$main_repo"
 
   if git -C "$main_repo" worktree remove "$selected_path"; then
     git -C "$main_repo" worktree prune
