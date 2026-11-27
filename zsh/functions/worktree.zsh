@@ -201,33 +201,172 @@ _wt_known_repos() {
 }
 
 # Picker over the repos that have a folder in $WT_DIR. Sets REPLY to the main repo path.
+# With --add, a last row opens a folder browser to add a repo that has no worktrees yet.
 _wt_pick_repo() {
+  local add=0
+  [[ "${1:-}" == --add ]] && add=1
+
   local -a items names mains
-  local i
+  local i here
   _wt_known_repos
+
+  # The repo we're in is always an option, even before it has a worktree folder.
+  here="$(_wt_main_of 2>/dev/null)"
+  if [ -n "$here" ] && (( ! ${mains[(Ie)$here]} )); then
+    names=("${here:t}" "${names[@]}")
+    mains=("$here" "${mains[@]}")
+  fi
+
   for (( i=1; i<=${#mains}; i++ )); do
     items+=("${names[$i]}"$'\t'"${(D)mains[$i]}")
   done
 
   if (( ${#mains} == 0 )); then
+    if (( add )); then
+      _wt_browse_repo
+      return
+    fi
     _wt_err "Not inside a git repository, and no repos found in ${(D)WT_DIR}"
     _wt_note "cd into a repo and run wt there first."
     return 1
   fi
 
+  (( add )) && items+=("" "+ add repo"$'\t'"browse for a repo without worktrees")
+
   # Start on the repo we're in, if any.
-  local _wt_start=1 here
-  here="$(_wt_main_of 2>/dev/null)"
+  local _wt_start=1
   [ -n "$here" ] && (( ${mains[(Ie)$here]} )) && _wt_start=${mains[(Ie)$here]}
 
   _wt_select "Which repo?" "↑↓ move · enter select · q cancel" "$_wt_mag" "${items[@]}" || return 1
+  if (( REPLY > ${#mains} )); then
+    _wt_browse_repo
+    return
+  fi
   REPLY="${mains[$REPLY]}"
 }
 
-# Sets the caller's MAIN, REPO_NAME and REPO_WORKTREES_DIR: from the current repo,
-# or from a picker when run outside one.
+# Folder browser for picking a git repo, starting in the folder that holds $WT_DIR.
+# ↑↓ move · → open folder · ← parent folder · enter picks a repo (or opens a folder).
+# Sets REPLY to the repo's main path; returns 1 if cancelled.
+_wt_browse_repo() {
+  setopt localoptions noxtrace
+
+  local cur="${WT_DIR:h}" came_from=""
+  [ -d "$cur" ] || cur="$HOME"
+
+  local -a known_mains
+  () { local -a names mains; _wt_known_repos; known_mains=("${mains[@]}"); }
+
+  local -a dirs labels details
+  local idx top drawn=0 cancelled=0 picked="" key rest d i n w rows lines
+
+  printf '\033[?25l'
+  trap 'printf "\033[?25h"' EXIT
+
+  while true; do
+    # (Re)list the current folder: visible subfolders, repos marked.
+    dirs=() labels=() details=()
+    for d in "$cur"/*(N/); do
+      [ "${d:A}" = "${WT_DIR:A}" ] && continue
+      dirs+=("$d")
+      if [ -e "$d/.git" ]; then
+        labels+=("$d:t")
+        if (( ${known_mains[(Ie)${d:A}]} )); then details+=("git repo · added"); else details+=("git repo"); fi
+      else
+        labels+=("$d:t/")
+        details+=("")
+      fi
+    done
+
+    idx=1
+    if [ -n "$came_from" ]; then
+      i=${dirs[(Ie)$came_from]}
+      (( i )) && idx=$i
+      came_from=""
+    fi
+    top=1
+
+    # Inner loop: move within this folder until we change folder or finish.
+    while true; do
+      rows=$(( ${LINES:-24} - 4 ))
+      (( rows > 15 )) && rows=15
+      (( rows < 3 )) && rows=3
+      (( idx < top )) && top=$idx
+      (( idx >= top + rows )) && top=$(( idx - rows + 1 ))
+
+      w=0
+      for n in "${labels[@]}"; do (( ${#n} > w )) && w=${#n}; done
+      (( w > ${COLUMNS:-80} - 30 )) && w=$(( ${COLUMNS:-80} - 30 ))
+      (( w < 10 )) && w=10
+
+      (( drawn )) && printf '\033[%dA' "$drawn"
+      printf '\033[J'
+      _wt_picker_header "Add which repo?" "←→ folders · ↑↓ move · enter select · q cancel"
+      printf '  %s%s%s\n' "$_wt_d" "${(D)cur}" "$_wt_0"
+      lines=2
+      if (( ${#dirs} == 0 )); then
+        printf '  %s(no folders · ← to go back)%s\n' "$_wt_d" "$_wt_0"
+        lines=3
+      fi
+      for (( i=top; i<=${#dirs} && i<top+rows; i++ )); do
+        n="${labels[$i]}"
+        (( ${#n} > w )) && n="${n[1,w-1]}…"
+        if (( i == idx )); then
+          printf '%s❯%s %s%s%-*s%s  %s%s%s\n' "$_wt_mag" "$_wt_0" "$_wt_b" "$_wt_mag" "$w" "$n" "$_wt_0" "$_wt_d" "${details[$i]}" "$_wt_0"
+        else
+          printf '  %-*s  %s%s%s\n' "$w" "$n" "$_wt_d" "${details[$i]}" "$_wt_0"
+        fi
+        (( lines++ ))
+      done
+      if (( ${#dirs} > rows )); then
+        printf '  %s%d–%d of %d%s\n' "$_wt_d" "$top" "$(( top + rows - 1 > ${#dirs} ? ${#dirs} : top + rows - 1 ))" "${#dirs}" "$_wt_0"
+        (( lines++ ))
+      fi
+      drawn=$lines
+
+      rest=""
+      IFS= read -rs -k1 key || key=q
+      if [[ "$key" == $'\e' ]]; then
+        IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
+        key="${key}${rest}"
+      fi
+
+      case "$key" in
+        $'\e[A'|k) (( ${#dirs} )) && idx=$(( (idx - 2 + ${#dirs}) % ${#dirs} + 1 )) ;;
+        $'\e[B'|j) (( ${#dirs} )) && idx=$(( idx % ${#dirs} + 1 )) ;;
+        $'\e[C'|l)
+          # Repos are what we're picking, so → only opens plain folders.
+          (( ${#dirs} )) && [ ! -e "${dirs[$idx]}/.git" ] && { cur="${dirs[$idx]}"; break; } ;;
+        $'\e[D'|h)
+          [ "$cur" != / ] && { came_from="$cur"; cur="${cur:h}"; break; } ;;
+        $'\n'|$'\r')
+          (( ${#dirs} )) || continue
+          if [ -e "${dirs[$idx]}/.git" ]; then picked="${dirs[$idx]}"; else cur="${dirs[$idx]}"; break; fi ;;
+        q|$'\e'|$'\x03') cancelled=1 ;;
+      esac
+      [[ -n "$picked" ]] || (( cancelled )) && break 2
+    done
+  done
+
+  printf '\033[%dA\033[J\033[?25h' "$drawn"
+  if (( cancelled )); then
+    _wt_note "Cancelled"
+    return 1
+  fi
+
+  # A worktree was picked: use its main repo.
+  local m
+  m="$(_wt_main_of "$picked")"
+  REPLY="${m:-$picked}"
+  _wt_answer "Add which repo?" "${(D)REPLY}"
+}
+
+# Sets the caller's MAIN, REPO_NAME and REPO_WORKTREES_DIR: from main repo path $1
+# if given, else from the current repo, or from a picker when run outside one.
 _wt_resolve_repo() {
-  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [ -n "${1:-}" ]; then
+    MAIN="$1"
+  elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     MAIN="$(_wt_main_of)"
   else
     _wt_pick_repo || return 1
@@ -421,8 +560,7 @@ _wt_usage() {
   print -r -- "    wt ${_wt_cyn}<command>${o} ${d}[args]${o}"
   echo
   print -r -- "  ${b}COMMANDS${o}"
-  _wt_help_row new      "<branch> [base]" "Create a branch and its worktree" "(base: main/master)"
-  _wt_help_row existing "<branch>"        "Check out an existing branch in a new worktree"
+  _wt_help_row new      "[branch] [base]" "Worktree for a new or existing branch" "(pickers without a branch)"
   _wt_help_row go       "[branch]"        "Go to a worktree" "(picker lists other repos too)"
   _wt_help_row go       "-r [repo] [branch]" "Go to a worktree of another repo"
   _wt_help_row remove   "[branch]"        "Remove a worktree" "(picker without a branch)"
@@ -431,11 +569,148 @@ _wt_usage() {
   _wt_help_row setup    ""                "Choose the worktree folder"
   echo
   print -r -- "  ${b}OPTIONS${o}"
-  _wt_help_row --skip-install "" "Don't install dependencies" "(new, existing)"
+  _wt_help_row --skip-install "" "Don't install dependencies" "(new)"
   echo
   print -r -- "  ${d}Outside a repo, wt asks which repo to use.${o}"
   print -r -- "  ${d}Folder: ${dir:-not set up yet} · config: ${(D)$(_wt_config_file)}${o}"
   echo
+}
+
+# Prints the path of the worktree that has branch $2 checked out in repo $1.
+_wt_worktree_of() {
+  git -C "$1" worktree list --porcelain 2>/dev/null | awk -v ref="refs/heads/$2" '
+    /^worktree / { wt = substr($0, 10) }
+    $0 == "branch " ref { print wt; exit }'
+}
+
+# Picker of local branches that have no worktree yet, newest first, below a
+# "new branch" row. Picking that row (or having no free branches) asks for a name.
+# Sets REPLY to the branch name.
+_wt_pick_branch() {
+  local main="$1" b age
+  local -a used items
+  used=("${(@f)$(git -C "$main" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')}")
+
+  while IFS=$'\t' read -r b age; do
+    (( ${used[(Ie)$b]} )) && continue
+    items+=("$b"$'\t'"$age")
+    (( ${#items} >= 20 )) && break
+  done < <(git -C "$main" for-each-ref --sort=-committerdate \
+             --format=$'%(refname:short)\t%(committerdate:relative)' refs/heads)
+
+  if (( ${#items} )); then
+    _wt_select "Which branch?" "↑↓ move · enter select · q cancel" "$_wt_mag" \
+      "+ new branch"$'\t'"type a name" "" "${items[@]}" || return 1
+    if (( REPLY > 1 )); then
+      REPLY="${items[$(( REPLY - 2 ))]%%$'\t'*}"
+      return 0
+    fi
+  fi
+
+  local name=""
+  vared -p "%F{141}?%f %BBranch name%b %F{244}›%f " name || return 1
+  name="${name//[[:space:]]/}"
+  if [ -z "$name" ]; then
+    _wt_note "Cancelled"
+    return 1
+  fi
+  REPLY="$name"
+}
+
+# wt new [branch] [base] [--skip-install]
+# Without a branch: pick the repo, then the branch. Then:
+#   branch already has a worktree → offer to go there
+#   branch exists (locally or on origin) → check it out in a new worktree
+#   otherwise → create it from base (default: the repo's default branch)
+# Expects the caller's MAIN, REPO_NAME, REPO_WORKTREES_DIR (set here when picking).
+_wt_new() {
+  local branch="$1" base="$2"
+  shift 2
+  local -a prepare_args=("$@")
+
+  if [ -z "$branch" ]; then
+    if [[ ! -t 0 ]]; then
+      _wt_err "Missing branch name"
+      _wt_note "Usage: wt new [--skip-install] <branch> [base-branch]"
+      return 1
+    fi
+    _wt_pick_repo --add || return 0
+    _wt_resolve_repo "$REPLY" || return 1
+    _wt_pick_branch "$MAIN" || return 0
+    branch="$REPLY"
+  fi
+
+  if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+    _wt_err "'$branch' is not a valid branch name"
+    return 1
+  fi
+
+  local dir="$REPO_WORKTREES_DIR/${branch//\//-}"
+  local existing_wt
+  existing_wt="$(_wt_worktree_of "$MAIN" "$branch")"
+  [ -z "$existing_wt" ] && [ -d "$dir" ] && existing_wt="$dir"
+
+  if [ -n "$existing_wt" ]; then
+    _wt_warn "${_wt_cyn}${branch}${_wt_0} already has a worktree at ${(D)existing_wt}"
+    if [[ -t 0 ]] && _wt_confirm "Go to it?"; then
+      cd "$existing_wt"
+      return
+    fi
+    return 1
+  fi
+  if [ -e "$dir" ]; then
+    _wt_err "${(D)dir} already exists and is not a folder"
+    return 1
+  fi
+
+  mkdir -p "$REPO_WORKTREES_DIR" || return 1
+  print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
+
+  echo
+  _wt_step "Worktree for ${_wt_b}${REPO_NAME}${_wt_0} ${_wt_d}·${_wt_0} ${_wt_cyn}${branch}${_wt_0}"
+
+  local has_origin=0
+  if _wt_has_origin "$MAIN"; then
+    has_origin=1
+    _wt_spin "Fetching origin" "Fetched origin" git -C "$MAIN" fetch --quiet origin || return 1
+  fi
+
+  if git -C "$MAIN" show-ref --verify --quiet "refs/heads/$branch" ||
+     { (( has_origin )) && git -C "$MAIN" show-ref --verify --quiet "refs/remotes/origin/$branch"; }; then
+    # Existing branch: check it out (git sets up tracking for an origin-only branch).
+    [ -n "$base" ] && _wt_note "$branch already exists; ignoring base $base"
+    _wt_spin "Checking out $branch" "Checked out existing ${_wt_cyn}${branch}${_wt_0}" \
+      git -C "$MAIN" worktree add --quiet "$dir" "$branch" || return 1
+    cd "$dir" || return 1
+    prepare-worktree "${prepare_args[@]}" || return 1
+    _wt_ready "$branch" "" "$dir"
+    return
+  fi
+
+  # New branch from base.
+  if [ -z "$base" ]; then
+    base="$(_wt_default_branch "$MAIN")" || return 1
+  fi
+  local base_ref
+  base_ref="$(_wt_base_ref "$MAIN" "$base")"
+
+  if (( has_origin )); then
+    if ! git -C "$MAIN" show-ref --verify --quiet "refs/remotes/origin/$base"; then
+      _wt_err "Base branch '$base' does not exist on origin"
+      return 1
+    fi
+    # Fast-forward the local base branch too (fails harmlessly if it's checked out).
+    git -C "$MAIN" branch -f "$base" "$base_ref" >/dev/null 2>&1 || true
+  elif ! git -C "$MAIN" show-ref --verify --quiet "refs/heads/$base"; then
+    _wt_err "Base branch '$base' does not exist"
+    return 1
+  fi
+
+  _wt_spin "Creating $branch" "Created ${_wt_cyn}${branch}${_wt_0} ${_wt_d}from${_wt_0} $base_ref" \
+    git -C "$MAIN" worktree add --quiet -b "$branch" "$dir" "$base_ref" || return 1
+  cd "$dir" || return 1
+  prepare-worktree "${prepare_args[@]}" || return 1
+  _wt_ready "$branch" "$base_ref" "$dir"
 }
 
 # Prints the "ready" summary after a worktree is created.
@@ -547,11 +822,11 @@ wt() {
 
   case "${1:-}" in
     setup) _wt_setup; return ;;
-    new|existing|list|remove|go|clean) _wt_load_config || return 1 ;;
+    new|list|remove|go|clean) _wt_load_config || return 1 ;;
     "") _wt_load_config >/dev/null 2>&1; _wt_usage; return 0 ;;
     help|-h|--help) _wt_load_config >/dev/null 2>&1; _wt_usage; return 0 ;;
-    cd|rm|ls)
-      local -A renamed=(cd go rm remove ls list)
+    cd|rm|ls|existing)
+      local -A renamed=(cd go rm remove ls list existing new)
       _wt_err "'wt $1' is now 'wt ${renamed[$1]}'"
       return 1
       ;;
@@ -570,15 +845,19 @@ wt() {
     return
   fi
 
-  _wt_resolve_repo || return 1
+  # wt new without a branch picks the repo itself (_wt_new).
+  local needs_repo=1 a
+  if [[ "$1" == new ]]; then
+    needs_repo=0
+    for a in "${@:2}"; do [[ "$a" != -* ]] && needs_repo=1; done
+  fi
+  if (( needs_repo )); then
+    _wt_resolve_repo || return 1
+  fi
 
   case "$1" in
     new)
-      local -a prepare_args=()
-      local branch=""
-      local base=""
-      local -a pos_args=()
-
+      local -a prepare_args=() pos_args=()
       local arg
       for arg in "${@:2}"; do
         case "$arg" in
@@ -587,103 +866,7 @@ wt() {
           *) pos_args+=("$arg") ;;
         esac
       done
-
-      branch="${pos_args[1]:-}"
-      base="${pos_args[2]:-}"
-
-      if [ -z "$branch" ]; then
-        _wt_err "Missing branch name"
-        _wt_note "Usage: wt new [--skip-install] <branch> [base-branch]"
-        return 1
-      fi
-
-      if [ -z "$base" ]; then
-        base="$(_wt_default_branch "$MAIN")" || return 1
-      fi
-
-      local safe_branch="${branch//\//-}"
-      local dir="$REPO_WORKTREES_DIR/$safe_branch"
-
-      if [ -e "$dir" ]; then
-        _wt_err "${(D)dir} already exists"
-        _wt_note "Go there with: wt go $branch"
-        return 1
-      fi
-
-      mkdir -p "$REPO_WORKTREES_DIR" || return 1
-      print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
-
-      local base_ref
-      base_ref="$(_wt_base_ref "$MAIN" "$base")"
-
-      echo
-      _wt_step "New worktree for ${_wt_b}${REPO_NAME}${_wt_0} ${_wt_d}·${_wt_0} ${_wt_cyn}${branch}${_wt_0} ${_wt_d}from${_wt_0} $base_ref"
-
-      if _wt_has_origin "$MAIN"; then
-        _wt_spin "Fetching origin" "Fetched origin" git -C "$MAIN" fetch --quiet origin || return 1
-        if ! git -C "$MAIN" show-ref --verify --quiet "refs/remotes/origin/$base"; then
-          _wt_err "Base branch '$base' does not exist on origin"
-          return 1
-        fi
-        # Fast-forward the local base branch too (fails harmlessly if it's checked out).
-        git -C "$MAIN" branch -f "$base" "$base_ref" >/dev/null 2>&1 || true
-      elif ! git -C "$MAIN" show-ref --verify --quiet "refs/heads/$base"; then
-        _wt_err "Base branch '$base' does not exist"
-        return 1
-      fi
-
-      _wt_spin "Checking out $branch" "Checked out ${_wt_cyn}${branch}${_wt_0}" \
-        git -C "$MAIN" worktree add --quiet -b "$branch" "$dir" "$base_ref" || return 1
-      cd "$dir" || return 1
-
-      prepare-worktree "${prepare_args[@]}" || return 1
-      _wt_ready "$branch" "$base_ref" "$dir"
-      ;;
-
-    existing)
-      local -a prepare_args=()
-      local branch=""
-
-      local arg
-      for arg in "${@:2}"; do
-        case "$arg" in
-          --skip-install) prepare_args=(--skip-install) ;;
-          -i) ;; # install is the default now; accepted so old habits don't become a branch name
-          *) [ -z "$branch" ] && branch="$arg" ;;
-        esac
-      done
-
-      if [ -z "$branch" ]; then
-        _wt_err "Missing branch name"
-        _wt_note "Usage: wt existing [--skip-install] <branch>"
-        return 1
-      fi
-
-      local safe_branch="${branch//\//-}"
-      local dir="$REPO_WORKTREES_DIR/$safe_branch"
-
-      if [ -e "$dir" ]; then
-        _wt_err "${(D)dir} already exists"
-        _wt_note "Go there with: wt go $branch"
-        return 1
-      fi
-
-      mkdir -p "$REPO_WORKTREES_DIR" || return 1
-      print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
-
-      echo
-      _wt_step "Worktree for ${_wt_b}${REPO_NAME}${_wt_0} ${_wt_d}·${_wt_0} ${_wt_cyn}${branch}${_wt_0}"
-
-      if _wt_has_origin "$MAIN"; then
-        _wt_spin "Fetching origin" "Fetched origin" git -C "$MAIN" fetch --quiet origin || return 1
-      fi
-
-      _wt_spin "Checking out $branch" "Checked out ${_wt_cyn}${branch}${_wt_0}" \
-        git -C "$MAIN" worktree add --quiet "$dir" "$branch" || return 1
-      cd "$dir" || return 1
-
-      prepare-worktree "${prepare_args[@]}" || return 1
-      _wt_ready "$branch" "" "$dir"
+      _wt_new "${pos_args[1]:-}" "${pos_args[2]:-}" "${prepare_args[@]}"
       ;;
 
     list)
