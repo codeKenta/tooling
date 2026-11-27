@@ -215,6 +215,11 @@ _wt_pick_repo() {
     return 1
   fi
 
+  # Start on the repo we're in, if any.
+  local _wt_start=1 here
+  here="$(_wt_main_of 2>/dev/null)"
+  [ -n "$here" ] && (( ${mains[(Ie)$here]} )) && _wt_start=${mains[(Ie)$here]}
+
   _wt_select "Which repo?" "↑↓ move · enter select · q cancel" "$_wt_mag" "${items[@]}" || return 1
   REPLY="${mains[$REPLY]}"
 }
@@ -989,6 +994,7 @@ _wt_answer() {
 # Single-select picker used by the repo, cd and rm pickers.
 # Usage: _wt_select <title> <hint> <color-escape> <"name<TAB>detail">...
 # An empty item draws a divider that navigation skips.
+# The cursor starts on item $_wt_start if the caller sets it (local), else on item 1.
 # Sets REPLY to the chosen index; returns 1 if cancelled.
 _wt_select() {
   setopt localoptions noxtrace
@@ -1010,6 +1016,9 @@ _wt_select() {
   (( w > max_w )) && w=$max_w
 
   local total=${#names} idx=1 drawn=0 cancelled=0 step key rest i n
+  if [[ "${_wt_start:-}" == <-> ]] && (( _wt_start >= 1 && _wt_start <= total )) && [ -n "${names[$_wt_start]}" ]; then
+    idx=$_wt_start
+  fi
 
   printf '\033[?25l'
   trap 'printf "\033[?25h"' EXIT
@@ -1150,6 +1159,15 @@ _wt_cd_pick() {
         items+=("↪ ${names[$i]}"$'\t'"other repo · ${(D)mains[$i]}")
       done
     fi
+  fi
+
+  # Start on the worktree we're in (main repo row if we're in the main repo or elsewhere).
+  local _wt_start=1 top
+  top="$(git rev-parse --show-toplevel 2>/dev/null)"
+  if [ -n "$top" ] && [ "${top:h}" = "${dir:A}" ]; then
+    for (( i=3; i<=${#items}; i++ )); do
+      [ "${items[$i]%%$'\t'*}" = "${top:t}" ] && { _wt_start=$i; break; }
+    done
   fi
 
   _wt_select "Open which worktree?" "↑↓ move · enter open · q cancel" "$_wt_cyn" "${items[@]}" || return 0
