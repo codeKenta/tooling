@@ -8,6 +8,85 @@
 #     ...
 #   }
 
+# ── Output style ─────────────────────────────────────────────────────────────
+# Colors are on only when stdout is a terminal and NO_COLOR is unset. Every
+# public entry point re-checks, so piping `wt list` gives plain text.
+
+# Cool 256-color palette: sky cyan accent, electric blue, violet prompts, mint for
+# success, pink for errors, amber for warnings, slate gray for secondary text.
+_wt_init_style() {
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    typeset -g _wt_0=$'\e[0m' _wt_b=$'\e[1m' _wt_d=$'\e[38;5;244m' \
+      _wt_cyn=$'\e[38;5;81m' _wt_blu=$'\e[38;5;75m' _wt_mag=$'\e[38;5;141m' \
+      _wt_grn=$'\e[38;5;85m' _wt_red=$'\e[38;5;204m' _wt_ylw=$'\e[38;5;221m'
+  else
+    typeset -g _wt_0= _wt_b= _wt_d= _wt_cyn= _wt_blu= _wt_mag= _wt_grn= _wt_red= _wt_ylw=
+  fi
+}
+_wt_init_style
+
+_wt_ok()   { print -r -- "${_wt_grn}✓${_wt_0} $*"; }
+_wt_err()  { print -r -- "${_wt_red}✗${_wt_0} $*" >&2; }
+_wt_warn() { print -r -- "${_wt_ylw}!${_wt_0} $*"; }
+_wt_step() { print -r -- "${_wt_cyn}›${_wt_0} $*"; }
+_wt_note() { print -r -- "  ${_wt_d}$*${_wt_0}"; }
+_wt_kv()   { print -r -- "  ${_wt_d}${(r:7:)1}${_wt_0} $2"; }
+
+# Yes/no question where Enter means yes. Returns 0 for yes.
+_wt_confirm() {
+  local reply
+  print -rn -- "${_wt_mag}?${_wt_0} ${_wt_b}$1${_wt_0} ${_wt_d}(Y/n)${_wt_0} "
+  read -k 1 reply
+  [[ "$reply" != $'\n' ]] && echo
+  [[ "$reply" == $'\n' || "$reply" == [yY] ]]
+}
+
+# Runs a command behind a spinner and replaces it with a ✓/✗ line and the time taken.
+# The command's output is shown only if it fails.
+# Usage: _wt_spin <doing-message> <done-message> <command> [args...]
+_wt_spin() {
+  setopt localoptions localtraps nomonitor nonotify noxtrace
+
+  local msg="$1" done_msg="$2"
+  shift 2
+  local log rc start=$SECONDS
+  log="$(mktemp "${TMPDIR:-/tmp}/wt.XXXXXX")" || return 1
+
+  if [[ -t 1 ]]; then
+    "$@" </dev/null >"$log" 2>&1 &
+    local pid=$! i=0 took
+    local -a frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    trap 'kill $pid 2>/dev/null' INT
+    printf '\e[?25l'
+    while kill -0 $pid 2>/dev/null; do
+      took=$(( SECONDS - start ))
+      printf '\r\e[K%s%s%s %s…' "$_wt_blu" "${frames[i % 10 + 1]}" "$_wt_0" "$msg"
+      (( took >= 2 )) && printf ' %s%ds%s' "$_wt_d" "$took" "$_wt_0"
+      (( i++ ))
+      sleep 0.06
+    done
+    wait $pid
+    rc=$?
+    printf '\r\e[K\e[?25h'
+  else
+    "$@" </dev/null >"$log" 2>&1
+    rc=$?
+  fi
+
+  local took=$(( SECONDS - start )) suffix=""
+  (( took >= 2 )) && suffix=" ${_wt_d}${took}s${_wt_0}"
+  if (( rc == 0 )); then
+    _wt_ok "$done_msg$suffix"
+  else
+    _wt_err "$msg failed"
+    sed 's/^/    /' "$log" >&2
+  fi
+  rm -f "$log"
+  return $rc
+}
+
+# ── Config & first-time setup ────────────────────────────────────────────────
+
 _wt_config_file() {
   print -r -- "${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"
 }
@@ -26,7 +105,8 @@ _wt_setup() {
   f="$(_wt_config_file)"
 
   if [[ ! -t 0 ]]; then
-    echo "❌ wt is not set up. Run 'wt setup' in an interactive shell, or write WT_DIR=... to $f"
+    _wt_err "wt is not set up yet"
+    _wt_note "Run 'wt setup' in a terminal, or put WT_DIR=<folder> in ${(D)f}"
     return 1
   fi
 
@@ -36,30 +116,29 @@ _wt_setup() {
     [ -d "$HOME/Projects/worktrees" ] && default="$HOME/Projects/worktrees"
   fi
 
-  echo "🛠  wt setup: pick the folder where worktrees are created."
-  echo "   Each repo gets its own subfolder: <folder>/<repo>/<branch>"
+  echo
+  print -r -- "  ${_wt_mag}◆${_wt_0} ${_wt_b}${_wt_cyn}wt${_wt_0} ${_wt_b}setup${_wt_0}"
+  _wt_note "Pick the folder where worktrees are created."
+  _wt_note "Each repo gets its own subfolder: <folder>/<repo>/<branch>"
+  echo
 
   local dir="${(D)default}"
-  vared -p "Worktree folder (tab completes): " dir || return 1
+  vared -p "%F{141}?%f %BWorktree folder%b %F{244}›%f " dir || return 1
   dir="${dir/#\~/$HOME}"
   if [ -z "$dir" ]; then
-    echo "Cancelled"
+    _wt_note "Cancelled"
     return 1
   fi
   dir="${dir:a}"
 
   if [ -e "$dir" ] && [ ! -d "$dir" ]; then
-    echo "❌ $dir exists and is not a folder"
+    _wt_err "${(D)dir} exists and is not a folder"
     return 1
   fi
 
   if [ ! -d "$dir" ]; then
-    # Default yes: Enter or y creates it; any other key cancels.
-    local reply
-    read -k 1 "reply?${(D)dir} does not exist. Create it? [Y/n] "
-    [[ "$reply" != $'\n' ]] && echo
-    if [[ "$reply" != $'\n' && "$reply" != [yY] ]]; then
-      echo "Cancelled"
+    if ! _wt_confirm "${(D)dir} does not exist. Create it?"; then
+      _wt_note "Cancelled"
       return 1
     fi
     mkdir -p "$dir" || return 1
@@ -72,8 +151,12 @@ _wt_setup() {
   print -rl -- "WT_DIR=${(qq)dir}" "${lines[@]}" > "$f"
 
   WT_DIR="$dir"
-  echo "✅ Worktrees go in ${(D)dir} (saved to ${(D)f})"
+  _wt_ok "Worktrees go in ${_wt_b}${(D)dir}${_wt_0}"
+  _wt_note "Saved to ${(D)f} · change it with: wt setup"
+  echo
 }
+
+# ── Repo resolution ──────────────────────────────────────────────────────────
 
 # Prints the main worktree path of the repo containing $1 (default: cwd).
 _wt_main_of() {
@@ -105,24 +188,34 @@ _wt_main_for_dir() {
   return 1
 }
 
-# Picker over the repos that have a folder in $WT_DIR. Sets REPLY to the main repo path.
-_wt_pick_repo() {
-  local -a items mains
-  local d m
+# Fills the caller's `names` and `mains` arrays with the repos that have a folder
+# in $WT_DIR, skipping the main repo path $1 if given.
+_wt_known_repos() {
+  local skip="${1:-}" d m
   for d in "$WT_DIR"/*(N/); do
     m="$(_wt_main_for_dir "$d")" || continue
-    items+=("${d:t}"$'\t'"${(D)m}")
+    [ "$m" = "$skip" ] && continue
+    names+=("${d:t}")
     mains+=("$m")
+  done
+}
+
+# Picker over the repos that have a folder in $WT_DIR. Sets REPLY to the main repo path.
+_wt_pick_repo() {
+  local -a items names mains
+  local i
+  _wt_known_repos
+  for (( i=1; i<=${#mains}; i++ )); do
+    items+=("${names[$i]}"$'\t'"${(D)mains[$i]}")
   done
 
   if (( ${#mains} == 0 )); then
-    echo "❌ Not inside a git repository, and no repos found in ${(D)WT_DIR}"
-    echo "   cd into a repo and run wt there first."
+    _wt_err "Not inside a git repository, and no repos found in ${(D)WT_DIR}"
+    _wt_note "cd into a repo and run wt there first."
     return 1
   fi
 
-  echo "Not inside a git repository — pick one:"
-  _wt_select "↑↓ move · enter select · q cancel" 36 "${items[@]}" || return 1
+  _wt_select "Which repo?" "↑↓ move · enter select · q cancel" "$_wt_mag" "${items[@]}" || return 1
   REPLY="${mains[$REPLY]}"
 }
 
@@ -182,7 +275,8 @@ _wt_default_branch() {
     fi
   done
 
-  echo "❌ Could not work out the default branch of $main" >&2
+  _wt_err "Could not work out the default branch of ${(D)main}"
+  _wt_note "Pass one explicitly: wt new <branch> <base-branch>"
   return 1
 }
 
@@ -195,27 +289,27 @@ _wt_base_ref() {
   fi
 }
 
+# ── Preparing a new worktree ─────────────────────────────────────────────────
+
 # Copies gitignored env files from the main repo into the current worktree,
 # rewriting the main repo path to the worktree path. Run from the worktree root.
 sync-envs() {
   # err_return (not errexit): errexit would kill the interactive shell on failure.
   # localoptions restores the caller's options when the function returns.
   setopt localoptions err_return no_unset pipe_fail
+  _wt_init_style
 
   local OLD_ROOT NEW_ROOT
   if ! NEW_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    echo "❌ Not inside a git repository"
+    _wt_err "Not inside a git repository"
     return 1
   fi
   OLD_ROOT="$(_wt_main_of)"
 
   if [ "$OLD_ROOT" = "$NEW_ROOT" ]; then
-    echo "❌ This is the main repo; run sync-envs from a worktree"
+    _wt_err "This is the main repo; run sync-envs from a worktree"
     return 1
   fi
-
-  echo "🔁 Syncing env files from:"
-  echo "   $OLD_ROOT → $NEW_ROOT"
 
   # Directories to skip entirely. Worktrees nested inside the main repo are pruned so
   # their env files aren't copied over: the usual locations by name (covers stale or
@@ -229,90 +323,248 @@ sync-envs() {
     [[ "$wt" == "$OLD_ROOT"/* ]] && prune+=( -o -path "$wt" )
   done < <(git -C "$OLD_ROOT" worktree list --porcelain | sed -n 's/^worktree //p')
 
+  local -a copied skipped
+  local src rel dest
+  # The last pipeline stage runs in this shell in zsh, so the arrays survive the loop.
   find "$OLD_ROOT" \
     \( "${prune[@]}" \) -prune -o \
     -type f \
     \( -name ".env" -o -name ".env.*" -o -name "*.env" \) \
     ! -name "*.example" \
     -print \
-    | while read -r src; do
+    | while IFS= read -r src; do
+      rel="${src#$OLD_ROOT/}"
+      dest="$NEW_ROOT/$rel"
 
-      local rel="${src#$OLD_ROOT/}"
-      local dest="$NEW_ROOT/$rel"
-
-      mkdir -p "$(dirname "$dest")"
-
-      if [ ! -e "$dest" ]; then
-        sed "s|$OLD_ROOT|$NEW_ROOT|g" "$src" > "$dest"
-        echo "✅ copied $rel"
-      else
-        echo "⏭ skipped $rel"
+      if [ -e "$dest" ]; then
+        skipped+=("$rel")
+        continue
       fi
+      mkdir -p "$(dirname "$dest")"
+      sed "s|$OLD_ROOT|$NEW_ROOT|g" "$src" > "$dest"
+      copied+=("$rel")
     done
 
-  echo "🎉 Done"
-}
-
-# Installs JS dependencies with whichever package manager the lockfile points to.
-# Does nothing in repos without one.
-_wt_install() {
-  local pm
-  if [ -f pnpm-lock.yaml ]; then pm=pnpm
-  elif [ -f yarn.lock ]; then pm=yarn
-  elif [ -f bun.lock ] || [ -f bun.lockb ]; then pm=bun
-  elif [ -f package-lock.json ]; then pm=npm
-  else return 0
-  fi
-
-  if ! command -v "$pm" >/dev/null; then
-    echo "⚠️  Found a $pm lockfile but $pm is not installed; skipping install"
+  if (( ${#copied} + ${#skipped} == 0 )); then
+    _wt_ok "No env files to copy"
     return 0
   fi
 
-  echo "📦 $pm install"
-  "$pm" install
+  local n=${#copied}
+  _wt_ok "Copied $n env file$( (( n == 1 )) || print s) from ${(D)OLD_ROOT}"
+  for rel in "${copied[@]}"; do _wt_note "+ $rel"; done
+  (( ${#skipped} )) && _wt_note "${#skipped} already present"
+  return 0
+}
+
+# Prints the package manager whose lockfile is in the current directory, if any.
+_wt_pm() {
+  if [ -f pnpm-lock.yaml ]; then print pnpm
+  elif [ -f yarn.lock ]; then print yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then print bun
+  elif [ -f package-lock.json ]; then print npm
+  fi
 }
 
 # Gets a fresh worktree ready: install deps, copy env files, then run the
 # user's wt_post_create hook if the config defines one. Run from the worktree root.
 prepare-worktree() {
+  _wt_init_style
+
   local do_install=true
   [[ "${1:-}" == "--skip-install" ]] && do_install=false
 
-  local main
+  local main pm
   main="$(_wt_main_of)"
 
   if $do_install; then
-    _wt_install || return 1
+    pm="$(_wt_pm)"
+    if [ -n "$pm" ]; then
+      if command -v "$pm" >/dev/null; then
+        _wt_spin "Installing dependencies" "Installed dependencies ${_wt_d}($pm)${_wt_0}" "$pm" install || return 1
+      else
+        _wt_warn "Found a $pm lockfile but $pm is not installed — skipped install"
+      fi
+    fi
   fi
+
   sync-envs || return 1
 
   if (( $+functions[wt_post_create] )); then
+    _wt_step "Running wt_post_create"
     wt_post_create "${main:t}" "$main" || return 1
   fi
 }
 
+# ── wt ───────────────────────────────────────────────────────────────────────
+
+# One help row: cyan command, dim args, description; padded on the plain text.
+_wt_help_row() {
+  local cmd="$1" args="$2" desc="$3" note="${4:-}"
+  local plain="$cmd${args:+ $args}"
+  print -r -- "    ${_wt_cyn}${cmd}${_wt_0}${args:+ ${_wt_d}${args}${_wt_0}}${(l:24-${#plain}:: :)}${desc}${note:+ ${_wt_d}${note}${_wt_0}}"
+}
+
 _wt_usage() {
-  echo "Usage:"
-  echo "  wt new [--skip-install] <branch-name> [base-branch]   (base defaults to the repo's main/master)"
-  echo "  wt existing [--skip-install] <branch-name>"
-  echo "  wt ls"
-  echo "  wt rm [branch-name]   (no branch: pick interactively)"
-  echo "  wt cd [branch-name]   (no branch: pick interactively)"
-  echo "  wt clean"
-  echo "  wt setup              (change the worktree folder)"
+  local b="$_wt_b" d="$_wt_d" o="$_wt_0"
+  local dir="${WT_DIR:+${(D)WT_DIR}}"
+
   echo
-  echo "Outside a repo, wt asks which repo in ${(D)${WT_DIR:-<worktree folder>}} to use."
+  print -r -- "  ${_wt_mag}◆${o} ${b}${_wt_cyn}wt${o}  ${d}git worktrees for any repo${o}"
+  echo
+  print -r -- "  ${b}USAGE${o}"
+  print -r -- "    wt ${_wt_cyn}<command>${o} ${d}[args]${o}"
+  echo
+  print -r -- "  ${b}COMMANDS${o}"
+  _wt_help_row new      "<branch> [base]" "Create a branch and its worktree" "(base: main/master)"
+  _wt_help_row existing "<branch>"        "Check out an existing branch in a new worktree"
+  _wt_help_row go       "[branch]"        "Go to a worktree" "(picker lists other repos too)"
+  _wt_help_row go       "-r [repo] [branch]" "Go to a worktree of another repo"
+  _wt_help_row remove   "[branch]"        "Remove a worktree" "(picker without a branch)"
+  _wt_help_row list     ""                "List this repo's worktrees"
+  _wt_help_row clean    ""                "Pick finished worktrees to remove"
+  _wt_help_row setup    ""                "Choose the worktree folder"
+  echo
+  print -r -- "  ${b}OPTIONS${o}"
+  _wt_help_row --skip-install "" "Don't install dependencies" "(new, existing)"
+  echo
+  print -r -- "  ${d}Outside a repo, wt asks which repo to use.${o}"
+  print -r -- "  ${d}Folder: ${dir:-not set up yet} · config: ${(D)$(_wt_config_file)}${o}"
+  echo
+}
+
+# Prints the "ready" summary after a worktree is created.
+_wt_ready() {
+  local branch="$1" base="$2" dir="$3"
+  echo
+  print -r -- "${_wt_grn}✓${_wt_0} ${_wt_b}${branch}${_wt_0} is ready"
+  _wt_kv branch "${_wt_cyn}${branch}${_wt_0}"
+  [ -n "$base" ] && _wt_kv base "$base"
+  _wt_kv path "${(D)dir}"
+}
+
+# Table of the repo's worktrees: main repo, divider, then the rest. ▶ marks where you are.
+_wt_ls() {
+  local main="$1" wt_root="$2"
+
+  local -a paths branches
+  local line wt_path="" branch=""
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt_path="${line#worktree }"; branch="" ;;
+      "branch refs/heads/"*) branch="${line#branch refs/heads/}" ;;
+      "")
+        if [ -n "$wt_path" ]; then
+          paths+=("$wt_path")
+          branches+=("$branch")
+        fi
+        wt_path=""
+        ;;
+    esac
+  done < <(git -C "$main" worktree list --porcelain; echo)
+
+  local here
+  here="$(git rev-parse --show-toplevel 2>/dev/null)"
+
+  local -a names states ages
+  local i p name n ab state nw=0 bw=0 sw=0
+  for (( i=1; i<=${#paths}; i++ )); do
+    p="${paths[$i]}"
+    if (( i == 1 )); then
+      name="${main:t}"
+    else
+      name="${p#$wt_root/}"
+      name="${name#$main/}"
+    fi
+    names+=("$name")
+
+    if [ ! -d "$p" ]; then
+      state="missing"
+    else
+      n="$(git -C "$p" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      (( n > 0 )) && state="● $n changed" || state="clean"
+      ab="$(git -C "$p" rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null)"
+      if [ -n "$ab" ]; then
+        [ "${ab##*[[:space:]]}" != 0 ] && state+=" ↑${ab##*[[:space:]]}"
+        [ "${ab%%[[:space:]]*}" != 0 ] && state+=" ↓${ab%%[[:space:]]*}"
+      fi
+    fi
+    states+=("$state")
+    ages+=("$(git -C "$p" log -1 --format=%cr 2>/dev/null)")
+
+    [[ -z "${branches[$i]}" ]] && branches[$i]="(detached)"
+    (( ${#name} > nw )) && nw=${#name}
+    (( ${#branches[$i]} > bw )) && bw=${#branches[$i]}
+    (( ${#state} > sw )) && sw=${#state}
+  done
+
+  local count=$(( ${#paths} - 1 ))
+  print -r -- "${_wt_mag}◆${_wt_0} ${_wt_b}${main:t}${_wt_0}  ${_wt_d}${count} worktree$( (( count == 1 )) || print s) · ${(D)wt_root}${_wt_0}"
+
+  local mark scolor
+  for (( i=1; i<=${#paths}; i++ )); do
+    if (( i == 2 )); then
+      print -r -- "  ${_wt_d}${(l:nw+bw+sw+6::─:)}${_wt_0}"
+    fi
+    if [ "${paths[$i]}" = "$here" ]; then
+      mark="${_wt_grn}▶${_wt_0}"
+    else
+      mark=" "
+    fi
+    case "${states[$i]}" in
+      clean*) scolor="$_wt_d" ;;
+      missing) scolor="$_wt_red" ;;
+      *) scolor="$_wt_ylw" ;;
+    esac
+    printf '%s %s%-*s%s  %s%-*s%s  %s%-*s%s  %s%s%s\n' \
+      "$mark" "$_wt_b" "$nw" "${names[$i]}" "$_wt_0" \
+      "$_wt_blu" "$bw" "${branches[$i]}" "$_wt_0" \
+      "$scolor" "$sw" "${states[$i]}" "$_wt_0" \
+      "$_wt_d" "${ages[$i]}" "$_wt_0"
+  done
+}
+
+# Removes the worktree at $2 (of repo $1) behind a spinner, stepping out of it first.
+_wt_remove() {
+  local main="$1" dir="$2" name="${2:t}"
+
+  if [[ "$PWD/" == "$dir/"* ]]; then
+    cd "$main" || return 1
+    _wt_note "Moved to ${(D)main}"
+  fi
+
+  _wt_spin "Removing $name" "Removed ${_wt_b}$name${_wt_0}" git -C "$main" worktree remove "$dir" || return 1
+  git -C "$main" worktree prune
 }
 
 wt() {
+  _wt_init_style
+
   case "${1:-}" in
     setup) _wt_setup; return ;;
-    new|existing|ls|rm|cd|clean) _wt_load_config || return 1 ;;
-    *) _wt_load_config >/dev/null 2>&1; _wt_usage; return ;;
+    new|existing|list|remove|go|clean) _wt_load_config || return 1 ;;
+    "") _wt_load_config >/dev/null 2>&1; _wt_usage; return 0 ;;
+    help|-h|--help) _wt_load_config >/dev/null 2>&1; _wt_usage; return 0 ;;
+    cd|rm|ls)
+      local -A renamed=(cd go rm remove ls list)
+      _wt_err "'wt $1' is now 'wt ${renamed[$1]}'"
+      return 1
+      ;;
+    *)
+      _wt_err "Unknown command: $1"
+      _wt_note "Run 'wt' to see all commands"
+      return 1
+      ;;
   esac
 
   local MAIN REPO_NAME REPO_WORKTREES_DIR
+
+  # wt go -r [repo] [branch]: go to a worktree of another repo.
+  if [[ "$1" == go && ( "${2:-}" == -r || "${2:-}" == --repo ) ]]; then
+    _wt_go_repo "${@:3}"
+    return
+  fi
+
   _wt_resolve_repo || return 1
 
   case "$1" in
@@ -335,7 +587,8 @@ wt() {
       base="${pos_args[2]:-}"
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt new [--skip-install] <branch-name> [base-branch]"
+        _wt_err "Missing branch name"
+        _wt_note "Usage: wt new [--skip-install] <branch> [base-branch]"
         return 1
       fi
 
@@ -346,34 +599,40 @@ wt() {
       local safe_branch="${branch//\//-}"
       local dir="$REPO_WORKTREES_DIR/$safe_branch"
 
+      if [ -e "$dir" ]; then
+        _wt_err "${(D)dir} already exists"
+        _wt_note "Go there with: wt go $branch"
+        return 1
+      fi
+
       mkdir -p "$REPO_WORKTREES_DIR" || return 1
       print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
 
       local base_ref
       base_ref="$(_wt_base_ref "$MAIN" "$base")"
 
+      echo
+      _wt_step "New worktree for ${_wt_b}${REPO_NAME}${_wt_0} ${_wt_d}·${_wt_0} ${_wt_cyn}${branch}${_wt_0} ${_wt_d}from${_wt_0} $base_ref"
+
       if _wt_has_origin "$MAIN"; then
-        git -C "$MAIN" fetch origin || return 1
+        _wt_spin "Fetching origin" "Fetched origin" git -C "$MAIN" fetch --quiet origin || return 1
         if ! git -C "$MAIN" show-ref --verify --quiet "refs/remotes/origin/$base"; then
-          echo "❌ Base branch '$base' does not exist on origin"
+          _wt_err "Base branch '$base' does not exist on origin"
           return 1
         fi
         # Fast-forward the local base branch too (fails harmlessly if it's checked out).
-        git -C "$MAIN" branch -f "$base" "$base_ref" 2>/dev/null || true
+        git -C "$MAIN" branch -f "$base" "$base_ref" >/dev/null 2>&1 || true
       elif ! git -C "$MAIN" show-ref --verify --quiet "refs/heads/$base"; then
-        echo "❌ Base branch '$base' does not exist"
+        _wt_err "Base branch '$base' does not exist"
         return 1
       fi
 
-      git -C "$MAIN" worktree add -b "$branch" "$dir" "$base_ref" || return 1
+      _wt_spin "Checking out $branch" "Checked out ${_wt_cyn}${branch}${_wt_0}" \
+        git -C "$MAIN" worktree add --quiet -b "$branch" "$dir" "$base_ref" || return 1
       cd "$dir" || return 1
 
-      prepare-worktree "${prepare_args[@]}"
-
-      echo "✅ Created worktree:"
-      echo "   branch: $branch"
-      echo "   base:   $base_ref"
-      echo "   dir:    $dir"
+      prepare-worktree "${prepare_args[@]}" || return 1
+      _wt_ready "$branch" "$base_ref" "$dir"
       ;;
 
     existing)
@@ -390,32 +649,43 @@ wt() {
       done
 
       if [ -z "$branch" ]; then
-        echo "Usage: wt existing [--skip-install] <branch-name>"
+        _wt_err "Missing branch name"
+        _wt_note "Usage: wt existing [--skip-install] <branch>"
         return 1
       fi
 
       local safe_branch="${branch//\//-}"
       local dir="$REPO_WORKTREES_DIR/$safe_branch"
 
+      if [ -e "$dir" ]; then
+        _wt_err "${(D)dir} already exists"
+        _wt_note "Go there with: wt go $branch"
+        return 1
+      fi
+
       mkdir -p "$REPO_WORKTREES_DIR" || return 1
       print -r -- "$MAIN" > "$REPO_WORKTREES_DIR/.wt-main"
 
-      _wt_has_origin "$MAIN" && git -C "$MAIN" fetch origin
+      echo
+      _wt_step "Worktree for ${_wt_b}${REPO_NAME}${_wt_0} ${_wt_d}·${_wt_0} ${_wt_cyn}${branch}${_wt_0}"
 
-      git -C "$MAIN" worktree add "$dir" "$branch" || return 1
+      if _wt_has_origin "$MAIN"; then
+        _wt_spin "Fetching origin" "Fetched origin" git -C "$MAIN" fetch --quiet origin || return 1
+      fi
+
+      _wt_spin "Checking out $branch" "Checked out ${_wt_cyn}${branch}${_wt_0}" \
+        git -C "$MAIN" worktree add --quiet "$dir" "$branch" || return 1
       cd "$dir" || return 1
 
-      prepare-worktree "${prepare_args[@]}"
-
-      echo "✅ Added existing branch worktree:"
-      echo "$dir"
+      prepare-worktree "${prepare_args[@]}" || return 1
+      _wt_ready "$branch" "" "$dir"
       ;;
 
-    ls)
-      git -C "$MAIN" worktree list
+    list)
+      _wt_ls "$MAIN" "$REPO_WORKTREES_DIR"
       ;;
 
-    rm)
+    remove)
       local branch="${2:-}"
 
       if [ -z "$branch" ]; then
@@ -423,28 +693,25 @@ wt() {
         return
       fi
 
-      local safe_branch="${branch//\//-}"
-      local dir="$REPO_WORKTREES_DIR/$safe_branch"
+      local dir="$REPO_WORKTREES_DIR/${branch//\//-}"
+      if [ ! -d "$dir" ]; then
+        _wt_err "No worktree for '$branch' in ${(D)REPO_WORKTREES_DIR}"
+        _wt_note "Run 'wt remove' to pick one"
+        return 1
+      fi
 
-      # Step out first in case we're standing in the worktree being removed.
-      cd "$MAIN" || return 1
-      git worktree remove "$dir" || return 1
-      git worktree prune
-
-      echo "🧹 Removed worktree:"
-      echo "$dir"
+      _wt_remove "$MAIN" "$dir"
       ;;
 
-    cd)
+    go)
       local branch="${2:-}"
 
       if [ -z "$branch" ]; then
-        _wt_cd_pick "$MAIN" "$REPO_WORKTREES_DIR"
+        _wt_cd_pick "$MAIN" "$REPO_WORKTREES_DIR" --others
         return
       fi
 
-      local safe_branch="${branch//\//-}"
-      cd "$REPO_WORKTREES_DIR/$safe_branch" || return 1
+      _wt_go_branch "$REPO_WORKTREES_DIR" "$branch"
       ;;
 
     clean)
@@ -505,7 +772,9 @@ _wt_clean() {
 
   local main="$1" base="$2" wt_root="$3"
 
-  _wt_has_origin "$main" && git fetch --prune --quiet origin
+  if _wt_has_origin "$main"; then
+    _wt_spin "Fetching origin" "Fetched origin" git fetch --prune --quiet origin || return 1
+  fi
   git worktree prune
 
   local -a paths branches
@@ -526,15 +795,14 @@ _wt_clean() {
 
   local total=${#paths[@]}
   if (( total == 0 )); then
-    echo "No worktrees to clean"
+    _wt_ok "No worktrees to clean"
     return 0
   fi
-
-  echo "🔍 Checking $total worktrees…"
 
   local -a names labels ages selected
   local i state name nw=0 lw=0 aw=0
   for (( i=1; i<=total; i++ )); do
+    printf '\r\e[K%s›%s Checking worktrees %s%d/%d%s' "$_wt_cyn" "$_wt_0" "$_wt_d" "$i" "$total" "$_wt_0"
     state="$(_wt_clean_state "${paths[$i]}" "${branches[$i]}" "$base")"
     selected+=("${state%%$'\t'*}")
     labels+=("${state#*$'\t'}")
@@ -546,43 +814,46 @@ _wt_clean() {
     (( ${#labels[$i]} > lw )) && lw=${#labels[$i]}
     (( ${#ages[$i]} > aw )) && aw=${#ages[$i]}
   done
+  printf '\r\e[K'
 
   # Keep each row on one terminal line so redraws stay aligned.
-  local max_nw=$(( ${COLUMNS:-120} - 1 - 6 - 2 - lw - 2 - aw ))
+  local max_nw=$(( ${COLUMNS:-120} - 1 - 4 - 2 - lw - 2 - aw ))
   (( max_nw < 12 )) && max_nw=12
   (( nw > max_nw )) && nw=$max_nw
 
   local idx=1 drawn=0
+  local title="Remove which worktrees?"
 
   _wt_clean_draw() {
     (( drawn )) && printf '\033[%dA' $(( total + 1 ))
     drawn=1
     printf '\033[J'
-    printf "\033[2m  ↑↓ move · space toggle · a all/none · enter continue · q cancel\033[0m\n"
+    _wt_picker_header "$title" "↑↓ move · space toggle · a all · enter confirm · q cancel"
     local j n mark color
     for (( j=1; j<=total; j++ )); do
       n="${names[$j]}"
       (( ${#n} > nw )) && n="${n[1,nw-1]}…"
-      (( selected[j] )) && mark="[x]" || mark="[ ]"
+      (( selected[j] )) && mark="${_wt_grn}◉${_wt_0}" || mark="${_wt_d}○${_wt_0}"
       case "${labels[$j]}" in
-        *changes) color=31 ;;
-        merged|squash-merged|"remote gone") color=32 ;;
-        *) color=33 ;;
+        *changes) color="$_wt_red" ;;
+        merged|squash-merged|"remote gone") color="$_wt_grn" ;;
+        *) color="$_wt_ylw" ;;
       esac
       if (( j == idx )); then
-        printf "\033[1m▶ %s %-*s\033[0m  \033[%sm%-*s\033[0m  \033[2m%s\033[0m\n" "$mark" "$nw" "$n" "$color" "$lw" "${labels[$j]}" "${ages[$j]}"
+        printf '%s❯%s %s %s%s%-*s%s  %s%-*s%s  %s%s%s\n' "$_wt_cyn" "$_wt_0" "$mark" "$_wt_b" "$_wt_cyn" "$nw" "$n" "$_wt_0" "$color" "$lw" "${labels[$j]}" "$_wt_0" "$_wt_d" "${ages[$j]}" "$_wt_0"
       else
-        printf "  %s %-*s  \033[%sm%-*s\033[0m  \033[2m%s\033[0m\n" "$mark" "$nw" "$n" "$color" "$lw" "${labels[$j]}" "${ages[$j]}"
+        printf '  %s %-*s  %s%-*s%s  %s%s%s\n' "$mark" "$nw" "$n" "$color" "$lw" "${labels[$j]}" "$_wt_0" "$_wt_d" "${ages[$j]}" "$_wt_0"
       fi
     done
   }
 
+  printf '\033[?25l'
   _wt_clean_draw
 
   local key rest
   while true; do
     rest=""
-    IFS= read -rs -k1 key
+    IFS= read -rs -k1 key || key=q  # stdin closed: treat as cancel
     if [[ "$key" == $'\e' ]]; then
       IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
       key="${key}${rest}"
@@ -599,9 +870,9 @@ _wt_clean() {
         ;;
       $'\n'|$'\r') break ;;
       q|$'\e'|$'\x03')
-        printf '\033[%dA\033[J' $(( total + 1 ))
+        printf '\033[%dA\033[J\033[?25h' $(( total + 1 ))
         unfunction _wt_clean_draw
-        echo "Cancelled"
+        _wt_note "Cancelled"
         return 0
         ;;
     esac
@@ -609,6 +880,7 @@ _wt_clean() {
     _wt_clean_draw
   done
 
+  printf '\033[%dA\033[J\033[?25h' $(( total + 1 ))
   unfunction _wt_clean_draw
 
   local -a to_remove forced_names risky_paths risky_names
@@ -622,30 +894,28 @@ _wt_clean() {
     elif [[ "${labels[$i]}" == *" + changes" ]]; then
       # Unmerged with changes: only removed if explicitly confirmed below.
       risky_paths+=("${paths[$i]}")
-      risky_names+=("${names[$i]}  (${labels[$i]})")
+      risky_names+=("${names[$i]}  ${_wt_d}${labels[$i]}${_wt_0}")
       continue
     fi
     to_remove+=("${paths[$i]}")
   done
 
-  if (( ${#to_remove} + ${#risky_paths} == 0 )); then
-    echo "Nothing selected"
+  local n_sel=$(( ${#to_remove} + ${#risky_paths} ))
+  if (( n_sel == 0 )); then
+    _wt_note "Nothing selected"
     return 0
   fi
+  _wt_answer "$title" "$n_sel selected"
 
   if (( ${#forced_names} > 0 )); then
-    echo "⚠️  Merged, but uncommitted changes will be discarded:"
-    printf '     %s\n' "${forced_names[@]}"
+    _wt_warn "Merged, but their uncommitted changes will be discarded:"
+    for name in "${forced_names[@]}"; do print -r -- "    $name"; done
   fi
 
   if (( ${#risky_paths} > 0 )); then
-    echo "⚠️  NOT merged — uncommitted changes are lost if forced:"
-    printf '     %s\n' "${risky_names[@]}"
-    # Default yes: Enter or y confirms; any other key skips them.
-    local force_reply
-    read -k 1 "force_reply?Force-remove these too? [Y/n] "
-    [[ "$force_reply" != $'\n' ]] && echo
-    if [[ "$force_reply" == $'\n' || "$force_reply" == [yY] ]]; then
+    _wt_warn "${_wt_b}Not merged${_wt_0} — uncommitted changes are lost if forced:"
+    for name in "${risky_names[@]}"; do print -r -- "    $name"; done
+    if _wt_confirm "Force-remove these too?"; then
       for p in "${risky_paths[@]}"; do
         force[$p]=1
         to_remove+=("$p")
@@ -654,16 +924,13 @@ _wt_clean() {
   fi
 
   if (( ${#to_remove} == 0 )); then
-    echo "Nothing to remove"
+    _wt_note "Nothing to remove"
     return 0
   fi
 
-  # Default yes: Enter or y confirms; any other key cancels.
-  local reply
-  read -k 1 "reply?Remove ${#to_remove} worktree(s)? Branches are kept. [Y/n] "
-  [[ "$reply" != $'\n' ]] && echo
-  if [[ "$reply" != $'\n' && "$reply" != [yY] ]]; then
-    echo "Cancelled"
+  local n_rm=${#to_remove}
+  if ! _wt_confirm "Remove $n_rm worktree$( (( n_rm == 1 )) || print s)? Branches are kept."; then
+    _wt_note "Cancelled"
     return 0
   fi
 
@@ -675,41 +942,59 @@ _wt_clean() {
     name="${p#$wt_root/}"
     name="${name#$main/}"
     if git worktree list --porcelain | grep -qF "worktree $p/"; then
-      echo "⏭ skipped $name (contains another worktree)"
+      _wt_warn "Skipped $name ${_wt_d}(contains another worktree)${_wt_0}"
       continue
     fi
-    # Deleting node_modules takes a while; show what's in progress.
-    printf '⏳ removing %s…' "$name"
-    if git worktree remove ${force[$p]:+--force} "$p"; then
-      printf '\r\033[K🧹 removed %s%s\n' "$name" "${force[$p]:+ (forced)}"
+    if _wt_spin "Removing $name" "Removed $name${force[$p]:+ ${_wt_d}(forced)${_wt_0}}" git worktree remove ${force[$p]:+--force} "$p"; then
       (( removed++ ))
-    else
-      printf '\r\033[K❌ failed %s\n' "$name"
     fi
   done
 
   git worktree prune
 
   if (( removed > 0 )) && [ -f "$main/pnpm-lock.yaml" ] && command -v pnpm >/dev/null; then
-    echo "🧹 Pruning pnpm store…"
-    pnpm store prune >/dev/null 2>&1 || echo "⚠️  pnpm store prune failed"
+    _wt_spin "Pruning pnpm store" "Pruned pnpm store" pnpm store prune || true
   fi
 
   free_after="$(df -k "$main" | awk 'NR==2 {print $4}')"
   local freed_kb=$(( free_after - free_before ))
   (( freed_kb < 0 )) && freed_kb=0  # free space drifts on its own; never report negative
-  printf '🎉 Removed %d worktree(s), freed %.1f GB\n' "$removed" $(( freed_kb / 1048576.0 ))
+  echo
+  local freed
+  if (( freed_kb >= 1048576 )); then
+    freed="$(printf '%.1f GB' $(( freed_kb / 1048576.0 )))"
+  else
+    freed="$(( freed_kb / 1024 )) MB"
+  fi
+  printf '%s✓%s %sRemoved %d worktree%s%s %s· freed %s%s\n' \
+    "$_wt_grn" "$_wt_0" "$_wt_b" "$removed" "$( (( removed == 1 )) || print s)" "$_wt_0" \
+    "$_wt_d" "$freed" "$_wt_0"
+}
+
+# Picker title line: "? <title>  <hint>", dropping the hint if it wouldn't fit on one line.
+_wt_picker_header() {
+  local title="$1" hint="$2"
+  if (( 2 + ${#title} + 2 + ${#hint} < ${COLUMNS:-80} )); then
+    printf '%s?%s %s%s%s  %s%s%s\n' "$_wt_mag" "$_wt_0" "$_wt_b" "$title" "$_wt_0" "$_wt_d" "$hint" "$_wt_0"
+  else
+    printf '%s?%s %s%s%s\n' "$_wt_mag" "$_wt_0" "$_wt_b" "$title" "$_wt_0"
+  fi
+}
+
+# Replaces a finished picker with its answer: "✓ <title> <answer>".
+_wt_answer() {
+  print -r -- "${_wt_grn}✓${_wt_0} ${_wt_b}$1${_wt_0} ${_wt_cyn}$2${_wt_0}"
 }
 
 # Single-select picker used by the repo, cd and rm pickers.
-# Usage: _wt_select <hint> <ansi-color> <"name<TAB>detail">...
+# Usage: _wt_select <title> <hint> <color-escape> <"name<TAB>detail">...
 # An empty item draws a divider that navigation skips.
 # Sets REPLY to the chosen index; returns 1 if cancelled.
 _wt_select() {
   setopt localoptions noxtrace
 
-  local hint="$1" color="$2"
-  shift 2
+  local title="$1" hint="$2" color="$3"
+  shift 3
 
   local -a names details
   local item w=0
@@ -732,21 +1017,22 @@ _wt_select() {
   while true; do
     (( drawn )) && printf '\033[%dA' $(( total + 1 ))
     drawn=1
-    printf '\033[J\033[2m  %s\033[0m\n' "$hint"
+    printf '\033[J'
+    _wt_picker_header "$title" "$hint"
     for (( i=1; i<=total; i++ )); do
       n="${names[$i]}"
       (( ${#n} > w )) && n="${n[1,w-1]}…"
       if [ -z "$n" ]; then
-        printf '\033[2m  %s\033[0m\n' "${(l:w::─:)}"
+        printf '  %s%s%s\n' "$_wt_d" "${(l:w::─:)}" "$_wt_0"
       elif (( i == idx )); then
-        printf '\033[1;%sm▶ %-*s\033[0m  \033[2m%s\033[0m\n' "$color" "$w" "$n" "${details[$i]}"
+        printf '%s❯%s %s%s%-*s%s  %s%s%s\n' "$color" "$_wt_0" "$_wt_b" "$color" "$w" "$n" "$_wt_0" "$_wt_d" "${details[$i]}" "$_wt_0"
       else
-        printf '  %-*s  \033[2m%s\033[0m\n' "$w" "$n" "${details[$i]}"
+        printf '  %-*s  %s%s%s\n' "$w" "$n" "$_wt_d" "${details[$i]}" "$_wt_0"
       fi
     done
 
     rest=""
-    IFS= read -rs -k1 key
+    IFS= read -rs -k1 key || key=q  # stdin closed: treat as cancel
     if [[ "$key" == $'\e' ]]; then
       IFS= read -rs -k2 -t 0.05 rest 2>/dev/null
       key="${key}${rest}"
@@ -767,8 +1053,12 @@ _wt_select() {
     done
   done
 
-  printf '\033[%dA\033[J' $(( total + 1 ))
-  (( cancelled )) && return 1
+  printf '\033[%dA\033[J\033[?25h' $(( total + 1 ))
+  if (( cancelled )); then
+    _wt_note "Cancelled"
+    return 1
+  fi
+  _wt_answer "$title" "${names[$idx]}"
   REPLY=$idx
 }
 
@@ -787,15 +1077,56 @@ _wt_select_items() {
   done
 }
 
+# cd into the worktree of branch $2 under worktrees dir $1.
+_wt_go_branch() {
+  local dir="$1/${2//\//-}"
+  if [ ! -d "$dir" ]; then
+    _wt_err "No worktree for '$2' in ${(D)1}"
+    _wt_note "Run 'wt go' to pick one"
+    return 1
+  fi
+  cd "$dir"
+}
+
+# wt go -r [repo] [branch]: picks the repo (or finds it by folder name), then the
+# worktree (or goes straight to the branch).
+_wt_go_repo() {
+  local want="${1:-}" branch="${2:-}" main=""
+
+  if [ -z "$want" ]; then
+    _wt_pick_repo || return 0
+    main="$REPLY"
+  else
+    local -a names mains
+    _wt_known_repos
+    local i=${names[(Ie)$want]}
+    if (( i == 0 )); then
+      _wt_err "No repo named '$want' in ${(D)WT_DIR}"
+      _wt_note "Run 'wt go -r' to pick one"
+      return 1
+    fi
+    main="${mains[$i]}"
+  fi
+
+  local wdir="$WT_DIR/${main:t}"
+  if [ -n "$branch" ]; then
+    _wt_go_branch "$wdir" "$branch"
+  else
+    _wt_cd_pick "$main" "$wdir"
+  fi
+}
+
 # Interactive cd: main repo row, divider, then each worktree dir under $2.
-# Usage: _wt_cd_pick <main-repo> <worktrees-dir>
+# With --others as $3, the other known repos follow after another divider;
+# picking one opens that repo's picker.
+# Usage: _wt_cd_pick <main-repo> <worktrees-dir> [--others]
 _wt_cd_pick() {
   setopt localoptions noxtrace
 
-  local main_repo="$1" dir="$2"
+  local main_repo="$1" dir="$2" others="${3:-}"
 
   if [ ! -d "$main_repo" ]; then
-    echo "Directory not found: $main_repo"
+    _wt_err "Folder not found: ${(D)main_repo}"
     return 1
   fi
 
@@ -803,26 +1134,39 @@ _wt_cd_pick() {
   local main_branch
   main_branch="$(git -C "$main_repo" branch --show-current 2>/dev/null)"
   local -a items wt_items
-  items=("$(basename "$main_repo") (${main_branch:-detached})"$'\t'"$(git -C "$main_repo" log -1 --format=%cr 2>/dev/null)")
-  wt_items=("${(@f)$(_wt_select_items "$dir")}")
-  [ -n "${wt_items[1]}" ] && items+=("" "${wt_items[@]}")
+  items=("${main_repo:t} (${main_branch:-detached})"$'\t'"$(git -C "$main_repo" log -1 --format=%cr 2>/dev/null)")
+  [ -d "$dir" ] && wt_items=("${(@f)$(_wt_select_items "$dir")}")
+  [ -n "${wt_items[1]:-}" ] && items+=("" "${wt_items[@]}")
 
-  _wt_select "↑↓ move · enter open · q cancel" 32 "${items[@]}" || return 0
+  # Other repos go last; remember where they start so a pick can be told apart.
+  local -a names mains
+  local first_other=0 i
+  if [ -n "$others" ]; then
+    _wt_known_repos "$main_repo"
+    if (( ${#mains} )); then
+      items+=("")
+      first_other=$(( ${#items} + 1 ))
+      for (( i=1; i<=${#mains}; i++ )); do
+        items+=("↪ ${names[$i]}"$'\t'"other repo · ${(D)mains[$i]}")
+      done
+    fi
+  fi
 
-  local name="${items[$REPLY]%%$'\t'*}"
-  printf '\033[1m→ %s\033[0m\n' "$name"
+  _wt_select "Open which worktree?" "↑↓ move · enter open · q cancel" "$_wt_cyn" "${items[@]}" || return 0
 
-  if (( REPLY == 1 )); then
+  if (( first_other && REPLY >= first_other )); then
+    local other="${mains[$(( REPLY - first_other + 1 ))]}"
+    _wt_cd_pick "$other" "$WT_DIR/${other:t}"
+  elif (( REPLY == 1 )); then
     cd "$main_repo" || return 1
   else
-    cd "$dir/$name" || return 1
+    cd "$dir/${items[$REPLY]%%$'\t'*}" || return 1
   fi
 }
 
-
 # Shortcuts for the interactive pickers of the current repo (or a picked one outside a repo).
-cdwt() { wt cd; }
-rmwt() { wt rm; }
+cdwt() { wt go; }
+rmwt() { wt remove; }
 
 # Interactive removal of one worktree dir under $2.
 # Usage: _wt_rm_pick <main-repo> <worktrees-dir>
@@ -835,25 +1179,11 @@ _wt_rm_pick() {
   [ -d "$dir" ] && items=("${(@f)$(_wt_select_items "$dir")}")
 
   if [ -z "${items[1]:-}" ]; then
-    echo "No worktrees found in $dir"
-    return 1
+    _wt_ok "No worktrees to remove in ${(D)dir}"
+    return 0
   fi
 
-  _wt_select "↑↓ move · enter remove · q cancel" 31 "${items[@]}" || return 0
+  _wt_select "Remove which worktree?" "↑↓ move · enter remove · q cancel" "$_wt_red" "${items[@]}" || return 0
 
-  local selected="${items[$REPLY]%%$'\t'*}"
-  printf '\033[1;31m✗ %s\033[0m\n' "$selected"
-
-  local selected_path="$dir/$selected"
-
-  # Step out first in case we're standing in the worktree being removed.
-  [[ "$PWD/" == "$selected_path/"* ]] && cd "$main_repo"
-
-  if git -C "$main_repo" worktree remove "$selected_path"; then
-    git -C "$main_repo" worktree prune
-    echo "🧹 Removed worktree: $selected"
-  else
-    echo "❌ Failed to remove worktree: $selected"
-    return 1
-  fi
+  _wt_remove "$main_repo" "$dir/${items[$REPLY]%%$'\t'*}"
 }
